@@ -1,0 +1,35 @@
+# Changelog
+
+## 0.2.0
+
+Ports the Claude Code original's 0.10 → 0.18.2 changes for the distillation loop (`claude-code-self-improving-skills`).
+
+### Changed
+- Thresholds: `SIS_DISTILL_THRESHOLD` 12 → 40, `SIS_MIN_FILE_EDITS` 2 → 3, counted per segment (since the last nudge, `distill_skill` call, or validated learned SKILL.md) instead of cumulatively.
+- New `SIS_DISTILL_READONLY_THRESHOLD` (80; 0 = off): a segment with no edits and 80 tool calls prompts to distill investigation technique.
+- `SIS_RENUDGE_INTERVAL` removed (no longer read).
+- New skills: description ≤300 characters, body ≤20,000 characters; an existing skill with a description over 300 may not grow it. Counted in characters, folded descriptions included.
+- File size cap 30KB → 64KB (a 20,000-character Korean body is about 60KB).
+- `skill-distiller` skill and `distill_skill` procedure: writing nothing is the default; new skills only for bars (a)(b)(c); one-sentence descriptions.
+- `distill_skill` returns `neighbours` (existing skills matching the recent conversation), `library` (count / cap) and `caps`.
+- The system advisory no longer points to `/curate-skills` (not an opencode command); it points to `curator_status`.
+- Debug log is written only with `SIS_DEBUG=1`.
+- Source split: `core.ts` (pure logic) and `similarity.ts`; `index.ts` exports only the plugin.
+
+### Added
+- Similarity gate: a new skill with the provenance marker whose name (Jaccard ≥0.5) or description (≥0.4) is too close to an existing skill is refused and kept in `self-improve/candidates/`; library cap `SIS_MAX_LEARNED_SKILLS` (100).
+- `apply_patch` is covered: targets come from the `*** Add/Update/Delete File` and `*** Move to` headers, so backup and validation now run for it.
+- `curator_status` lists stale (30 d) and archive (45 d; 60/90 if used 3+ times) candidates; user-authored, pinned and bundled skills excluded. Archiving is an agent move to `self-improve/archive/` after user confirmation.
+- Tests (`npm test`) and a `typecheck` script.
+
+### Fixed
+- Rollback of an invalid NEW SKILL.md restored an older backup of the same name into the skills folder, resurrecting a deleted skill. It now moves the new file to `candidates/` (nothing is deleted, no backup is restored).
+- Skills moved to the archive were recorded as "(deleted)" and stayed archived when they came back; now recorded as archived without the mark and set active again when present.
+- Editing a SKILL.md was counted as a view, so the distiller's own edits looked like use. Only `read` counts; the distiller's patches are not activity; idle takes the most recent timestamp instead of the first non-null one.
+- Hook errors: only intentional blocks reach the agent; internal errors are swallowed as before.
+
+### Upgrade notes
+- Copy `skills/` again into `~/.config/opencode/skills/`.
+- opencode loads only top-level files in `plugins/`; use a shim file (see README). The old README claim that cloning into `plugins/` is enough was wrong.
+- Existing state files keep working; new fields are optional and unknown fields are preserved.
+- Limit: the similarity gate sees English/digit tokens only, so Korean descriptions are compared by name overlap only.

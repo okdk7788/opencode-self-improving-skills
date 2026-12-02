@@ -8,11 +8,11 @@ Modeled on [Nous Research's Hermes Agent](https://hermes-agent.org/) self-evolut
 
 A 6-stage loop runs **entirely in the background**, no user intervention required to fire:
 
-1. **TRIGGER** — every LLM call, `experimental.chat.system.transform` injects an advisory. When the session has done substantial work (≥12 tool calls AND ≥2 file edits) and nothing's been distilled yet, the advisory surfaces `[자기개선 트리거]` telling the agent to distill.
+1. **TRIGGER** — every LLM call, `experimental.chat.system.transform` injects an advisory. When a session has done substantial work since the last nudge or distillation (≥40 tool calls AND ≥3 file edits in that segment, or ≥80 tool calls with no edits at all), a synthetic last message tells the agent to distill — or to say in one line why not. The counters restart after every nudge, every `distill_skill` call and every learned SKILL.md that passes validation, so there is no separate re-nudge interval.
 
 2. **REVIEW** — the sibling `skill-distiller` skill (loaded via the `skill` tool) holds the decision procedure: patch existing > patch umbrella > add supporting file > create new class-level skill only as last resort.
 
-3. **STORE** — writes go to `~/.config/opencode/skills/<name>/SKILL.md`. `tool.execute.before` backs up the prior file; `tool.execute.after` validates frontmatter and rolls back on corruption.
+3. **STORE** — writes go to `~/.config/opencode/skills/<name>/SKILL.md`. `tool.execute.before` backs up the prior file and refuses a bad *new* skill before it is written (`write`, `apply_patch` Add File); `tool.execute.after` validates and rolls back (`edit`, `apply_patch`). Rules: a new skill's description ≤300 characters (folded `>-`/`|` descriptions counted in full) and body ≤20,000 characters; an existing skill whose description is already over 300 may not grow it; a new skill with the plugin's provenance marker that is too similar to an existing one (name Jaccard ≥0.5 or description Jaccard ≥0.4) is blocked and kept in `self-improve/candidates/<name>/` — the error tells the agent to patch the existing skill; the learned-skill library is capped (default 100). Patching an existing skill is never blocked by the similarity gate. If an invalid *new* file is caught after the write, it is moved to `candidates/` — an older backup of the same name is never put back, and nothing is deleted.
 
 4. **DISCOVER** — opencode rescans the skills dir at session start; new skills appear automatically next session.
 
@@ -24,17 +24,28 @@ A 6-stage loop runs **entirely in the background**, no user intervention require
 
 ### From this repo (headless / TUI)
 
+opencode loads only the top-level `*.ts` / `*.js` files of `~/.config/opencode/plugins/` as plugins, so cloning the repo there is not enough — a one-line shim file at the top level loads it.
+
 ```bash
-# 1. clone into your opencode plugins directory
+# 1. clone next to the plugins (a sub-folder is NOT scanned for plugins)
 git clone https://github.com/okdk7788/opencode-self-improving-skills.git \
   ~/.config/opencode/plugins/self-improving-skills
 
-# 2. copy the companion skills
+# 2. shim: the top-level file opencode actually loads
+cat > ~/.config/opencode/plugins/self-improving-skills.ts <<'EOF'
+export { SelfImprovingSkills, default } from "./self-improving-skills/index.ts"
+EOF
+
+# 3. copy the companion skills
 cp -r ~/.config/opencode/plugins/self-improving-skills/skills/* \
   ~/.config/opencode/skills/
 ```
 
-opencode auto-loads local plugins from `~/.config/opencode/plugins/` at startup — no `opencode.json` change needed. Restart opencode and the loop is live.
+Restart opencode and the loop is live. No `opencode.json` change is needed.
+
+### Upgrading from 0.1.x
+
+`git pull` in the clone, then **copy `skills/` again** (step 3) — the bundled `skill-distiller` skill changed (writing nothing is the default; new-skill bars; 300-character descriptions). The plugin and the skill must match, otherwise the agent keeps following the old instructions. State files are read as before; the new fields are optional. See `CHANGELOG.md`.
 
 ### Verify
 
@@ -47,7 +58,7 @@ The plugin registers these tools (callable by the agent, no user prompt needed f
 | Tool | Autonomous? | Purpose |
 |---|---|---|
 | `distill_skill` | ✅ (via system-prompt nudge) | Trigger the distillation procedure |
-| `curator_status` | on-demand | Show learned skills + usage + idle/stale states |
+| `curator_status` | on-demand | Show learned skills + usage + idle days, and stale/archive candidates (see below) |
 | `optimize_skill` | ✅ (via evolution-candidate nudge) | Run GEPA-style evolution for one skill |
 | `evolution_status` | on-demand | Show outcome stats + optimization ranking |
 | `mark_skill_optimized` | internal | Stamp `optimized_at` after applying a rewrite |
@@ -71,20 +82,36 @@ self-improve/
 ├── skill_outcomes.json      # per-skill ok/fail outcomes + fail_signals + optimized_at
 ├── nudge_state.json         # per-session counters + nudged_at + outcome_recorded
 ├── curator_state.json       # last_run timestamp + run_count
-├── logs/                    # reserved for future curator log output
-└── backups/                 # auto-backups of every SKILL.md edit (10 per skill max)
+├── backups/                 # auto-backups of every SKILL.md edit (10 per skill max)
+├── candidates/              # new skills the similarity gate blocked, or invalid new files (kept, never deleted)
+├── archive/                 # skills the user agreed to retire (moved here by the agent)
+└── logs/                    # only with SIS_DEBUG=1
 ```
 
 ## Configuration (env vars)
 
 | Var | Default | Purpose |
 |---|---|---|
-| `SIS_DISTILL_THRESHOLD` | `12` | Tool calls in a session before distillation nudge fires |
-| `SIS_MIN_FILE_EDITS` | `2` | File edits required (filters out pure read/search turns) |
+| `SIS_DISTILL_THRESHOLD` | `40` | Tool calls since the last nudge / distillation before the nudge fires (original: `analyze_turn.py`) |
+| `SIS_MIN_FILE_EDITS` | `3` | File edits in the same segment (original: `analyze_turn.py`) |
+| `SIS_DISTILL_READONLY_THRESHOLD` | `80` | Tool calls in a segment with **0** edits — nudges to distill investigation/debugging technique. `0` turns it off |
+| `SIS_MAX_LEARNED_SKILLS` | `100` | Cap on learned skills (those with the provenance marker); new marked skills are refused at the cap. Patching is never refused |
 | `SIS_CURATE_MIN_SKILLS` | `8` | Learned-skill count for curation hint |
 | `SIS_CURATE_INTERVAL_DAYS` | `7` | Days between auto-curator hints |
 
+`SIS_RENUDGE_INTERVAL` (0.1.x) is gone and no longer read: the segment restart replaces it. Set `SIS_DEBUG=1` to append a per-call debug log to `self-improve/logs/plugin-debug.log` (off by default; it used to grow without limit).
+
 The evolution trigger has hard-coded thresholds (`use ≥ 2`, `fail ≥ 1`, 24h cooldown) — open an issue if you want them configurable.
+
+## Curation (`curator_status`)
+
+The tool computes the candidates; **nothing is moved automatically**. A learned skill is a *stale* candidate after 30 idle days and an *archive* candidate after 45 (60 / 90 if it was used 3+ times). Skills written by the user, pinned skills and the bundled `skill-distiller` / `optimize-skill` are never candidates. "Idle" is the most recent of the last use (`skill` tool), the last view (`read` of its SKILL.md) and the last patch by someone other than the distiller (a patch to a file marked `origin: distilled` is maintenance, not activity; edits are not counted as views, and neither is anything done while the distiller or curator is running). After the user confirms, the agent moves the skill folder to `~/.config/opencode/self-improve/archive/<name>` (`<name>.<YYYYmmddTHHMMSSZ>` if taken) — the archive lives outside `skills/` because opencode scans `skills/**/SKILL.md` recursively. A skill found there is recorded as archived (no "(deleted)"), and one that comes back is active again.
+
+## Limits
+
+- The similarity gate tokenizes English/digit words only. Two skills with Korean descriptions are not compared by description; only name overlap (hyphen-separated English tokens) catches them. Mixed or English descriptions work fully.
+- Relative paths in `apply_patch` headers are resolved against the plugin's working directory (`directory`); this has not been verified against every opencode version.
+- The distiller/user distinction for patches rests on `origin: distilled` in the file, so a user patch made through the agent to a distilled skill is counted as the distiller's.
 
 ## How this maps to the Claude Code originals
 
@@ -97,6 +124,8 @@ The evolution trigger has hard-coded thresholds (`use ≥ 2`, `fail ≥ 1`, 24h 
 | `Stop` hook (outcome recorder) | `event: session.idle` | Records success/failure per skill used |
 | `skill-distiller` subagent | `skill-distiller` skill | opencode: skills ARE the subagent mechanism |
 | `/distill-skill`, `/optimize-skill`, `/evolution-status`, `/curator-status` slash commands | custom tools | Same procedures, different invocation surface |
+| `/curate-skills` | `curator_status` + agent moves the folder after confirmation | No archive command in opencode; no file-moving code in the plugin |
+| `validate_skill.py`, `skill_similarity.py`, `skill_guard.py` | `core.ts`, `similarity.ts`, hooks | Same 300 / 20,000 caps and 0.5 / 0.4 thresholds; same tokenizer and stemmer (ported 1:1) |
 
 ## Upstream compatibility boundary
 
@@ -112,6 +141,16 @@ The `apply_patch` tool is included in `EDIT_TOOLS` because it is OpenCode's
 native file-edit operation; without it, a session can accumulate many tool
 calls while its file-edit count remains zero and the distillation threshold
 never fires.
+
+## Development
+
+```bash
+npm install
+npm test          # node --test test/*.test.ts (Node 24+, runs .ts directly)
+npm run typecheck
+```
+
+Pure logic is in `core.ts` and `similarity.ts` (Node built-ins only, paths as arguments); `index.ts` exports only the plugin. `test/hooks.test.ts` points `HOME` at a temp dir, so it never touches real state files.
 
 ## Why TypeScript, not Python (like the Claude original)
 

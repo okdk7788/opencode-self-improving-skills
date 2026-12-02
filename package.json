@@ -1,6 +1,6 @@
 {
   "name": "self-improving-skills",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "opencode port of Hermes-style self-improvement loop (UniM0cha/claude-self-improving-skills + okdk7788/skill-evolution). Distills learned skills after complex work, captures outcome telemetry, runs GEPA-style optimization.",
   "type": "module",
   "main": "./index.ts",
@@ -18,7 +18,13 @@
   ],
   "license": "MIT",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 --allowImportingTsExtensions --skipLibCheck --types node index.ts"
   },
-  "author": ""
+  "author": "",
+  "devDependencies": {
+    "@opencode-ai/plugin": "^1.19.6",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
 }

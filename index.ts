@@ -28,10 +28,16 @@
  *                  reflective rewrite→judge→pareto→diff loop, human-gated.
  *
  * Config (env vars):
- *   SIS_DISTILL_THRESHOLD   tool calls in a session before nudge (default 12)
- *   SIS_MIN_FILE_EDITS      file edits required (default 2)
+ *   SIS_DISTILL_THRESHOLD   tool calls since the last nudge/distillation (default 40)
+ *   SIS_MIN_FILE_EDITS      file edits in the same segment (default 3)
+ *   SIS_DISTILL_READONLY_THRESHOLD  tool calls in a segment with 0 edits (default 80, 0 = off)
+ *   SIS_MAX_LEARNED_SKILLS  learned-skill cap for new skills (default 100)
  *   SIS_CURATE_MIN_SKILLS   learned-skill count for curation hint (default 8)
  *   SIS_CURATE_INTERVAL_DAYS  days between auto-curator hints (default 7)
+ *   SIS_DEBUG=1             append a per-call debug log (off by default)
+ *
+ * Pure logic lives in core.ts / similarity.ts; this file only wires it to
+ * opencode and the real state paths.
  */
 
 import type { Plugin } from "@opencode-ai/plugin"
@@ -39,6 +45,33 @@ import { tool } from "@opencode-ai/plugin"
 import * as path from "path"
 import * as os from "os"
 import * as fs from "fs"
+import {
+  PROVENANCE_KEY,
+  BUNDLED_SKILLS,
+  SisBlockError,
+  isSkillPath,
+  skillNameFromPath,
+  parsePatchTargets,
+  validateSkillText,
+  hasProvenanceMarker,
+  gateNewSkill,
+  saveCandidate,
+  rollbackSkill,
+  applyBump,
+  idleDays,
+  curatorCandidates,
+  archivedNames,
+  reconcileUsage,
+  resetSegment,
+  pickNudgeTarget,
+  buildNudgeText,
+  DESC_CAP_NEW,
+  BODY_CAP_NEW,
+  type UsageRecord,
+  type SessionState,
+  type NudgeConfig,
+} from "./core.ts"
+import { factsFromText, learnedCount, relevantToText, type SkillFacts } from "./similarity.ts"
 
 // ────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -52,12 +85,15 @@ const OUTCOME_PATH = path.join(STATE_DIR, "skill_outcomes.json")
 const NUDGE_PATH = path.join(STATE_DIR, "nudge_state.json")
 const BACKUP_DIR = path.join(STATE_DIR, "backups")
 const CURATOR_STATE = path.join(STATE_DIR, "curator_state.json")
+// Archive and candidates live OUTSIDE skills/ — opencode scans skills/**/SKILL.md
+// recursively, so anything kept under skills/ would be loaded as a skill again.
+const ARCHIVE_DIR = path.join(STATE_DIR, "archive")
+const CANDIDATES_DIR = path.join(STATE_DIR, "candidates")
+const DEBUG = process.env.SIS_DEBUG === "1"
 
-const PROVENANCE_KEY = "self-improving-skills"
 // OpenCode's native patch tool is named `apply_patch`; keep it in the edit
 // counter so the distillation threshold works for real OpenCode sessions.
 const EDIT_TOOLS = new Set(["write", "edit", "apply_patch"])
-const SKILL_MARKER = "skill-distiller"
 
 function envInt(name: string, def: number): number {
   const v = process.env[name]
@@ -66,9 +102,15 @@ function envInt(name: string, def: number): number {
   return Number.isFinite(n) ? n : def
 }
 
-const DISTILL_THRESHOLD = envInt("SIS_DISTILL_THRESHOLD", 12)
-const MIN_FILE_EDITS = envInt("SIS_MIN_FILE_EDITS", 2)
-const RENUDGE_INTERVAL = envInt("SIS_RENUDGE_INTERVAL", 20)
+const DISTILL_THRESHOLD = envInt("SIS_DISTILL_THRESHOLD", 40)
+const MIN_FILE_EDITS = envInt("SIS_MIN_FILE_EDITS", 3)
+const READONLY_THRESHOLD = envInt("SIS_DISTILL_READONLY_THRESHOLD", 80)
+const MAX_LEARNED = envInt("SIS_MAX_LEARNED_SKILLS", 100)
+const NUDGE_CFG: NudgeConfig = {
+  threshold: DISTILL_THRESHOLD,
+  minEdits: MIN_FILE_EDITS,
+  readonlyThreshold: READONLY_THRESHOLD,
+}
 const CURATE_MIN_SKILLS = envInt("SIS_CURATE_MIN_SKILLS", 8)
 const CURATE_INTERVAL_DAYS = envInt("SIS_CURATE_INTERVAL_DAYS", 7)
 
@@ -77,7 +119,7 @@ const CURATE_INTERVAL_DAYS = envInt("SIS_CURATE_INTERVAL_DAYS", 7)
 // ────────────────────────────────────────────────────────────────────────────
 
 function ensureDirs(): void {
-  for (const d of [STATE_DIR, BACKUP_DIR, path.join(STATE_DIR, "logs")]) {
+  for (const d of [STATE_DIR, BACKUP_DIR]) {
     try { fs.mkdirSync(d, { recursive: true }) } catch { /* exists */ }
   }
 }
@@ -117,21 +159,6 @@ function nowIso(): string {
   return new Date().toISOString().replace(/\.\d+Z$/, "Z")
 }
 
-function isSkillPath(p: string | undefined | null): boolean {
-  if (!p) return false
-  const norm = String(p).replace(/\\/g, "/")
-  return norm.includes("/.config/opencode/skills/") && norm.endsWith("SKILL.md")
-}
-
-function skillNameFromPath(p: string | undefined | null): string | null {
-  if (!isSkillPath(p)) return null
-  const norm = String(p).replace(/\\/g, "/")
-  const idx = norm.lastIndexOf("/")
-  if (idx <= 0) return null
-  const dir = norm.slice(norm.lastIndexOf("/", idx - 1) + 1, idx)
-  return dir || null
-}
-
 function learnedSkillNames(): Set<string> {
   const names = new Set<string>()
   try {
@@ -153,10 +180,8 @@ function seedCreatedBy(name: string): "agent" | "user" {
   try {
     const safe = path.basename(name)
     const fp = path.join(SKILLS_DIR, safe, "SKILL.md")
-    const head = fs.readFileSync(fp, "utf-8").slice(0, 2048)
-    if (/origin\s*:\s*distilled/.test(head) || head.includes(`provenance: ${PROVENANCE_KEY}`)) {
-      return "agent"
-    }
+    if (hasProvenanceMarker(fs.readFileSync(fp, "utf-8"))) return "agent"
+
   } catch { /* fallthrough */ }
   return "user"
 }
@@ -164,20 +189,6 @@ function seedCreatedBy(name: string): "agent" | "user" {
 // ────────────────────────────────────────────────────────────────────────────
 // Usage telemetry — skill_usage.json
 // ────────────────────────────────────────────────────────────────────────────
-
-type UsageRecord = {
-  use_count: number
-  view_count: number
-  patch_count: number
-  last_used_at: string | null
-  last_viewed_at: string | null
-  last_patched_at: string | null
-  created_at: string
-  state: "active" | "stale" | "archived"
-  pinned: boolean
-  created_by: "agent" | "user" | "team"
-  absorbed_into: string | null
-}
 
 type UsageStore = {
   _meta: {
@@ -195,6 +206,7 @@ function emptyUsageRecord(): UsageRecord {
     last_used_at: null,
     last_viewed_at: null,
     last_patched_at: null,
+    last_user_patched_at: null,
     created_at: nowIso(),
     state: "active",
     pinned: false,
@@ -217,7 +229,7 @@ function saveUsage(data: UsageStore): void {
   writeJSONAtomic(USAGE_PATH, data)
 }
 
-function bumpUsage(skill: string, kind: "use" | "view" | "patch"): void {
+function bumpUsage(skill: string, kind: "use" | "view" | "patch", opts: { distilled?: boolean } = {}): void {
   try {
     // Reject reserved/malicious keys: "_meta" would clobber the store's
     // metadata bag, "__proto__"/"constructor"/"prototype" enable prototype
@@ -232,30 +244,19 @@ function bumpUsage(skill: string, kind: "use" | "view" | "patch"): void {
       ;(data[skill] as UsageRecord).created_by = seedCreatedBy(skill)
     }
     const rec = data[skill] as UsageRecord
-    if (kind === "use") { rec.use_count++; rec.last_used_at = nowIso() }
-    if (kind === "view") { rec.view_count++; rec.last_viewed_at = nowIso() }
-    if (kind === "patch") { rec.patch_count++; rec.last_patched_at = nowIso() }
+    applyBump(rec, kind, nowIso(), opts)
     saveUsage(data)
   } catch { /* best-effort */ }
+}
+
+function archiveFolders(): string[] {
+  return [ARCHIVE_DIR, path.join(SKILLS_DIR, ".archive")]
 }
 
 function forgetMissingUsage(existing: Set<string>): void {
   try {
     const data = loadUsage()
-    let changed = false
-    for (const key of Object.keys(data)) {
-      if (key === "_meta") continue
-      if (!existing.has(key) && !(data[key] as UsageRecord)?.pinned) {
-        // mark absorbed rather than delete (preserves audit trail)
-        const rec = data[key] as UsageRecord
-        if (rec && rec.state !== "archived") {
-          rec.state = "archived"
-          rec.absorbed_into = "(deleted)"
-          changed = true
-        }
-      }
-    }
-    if (changed) saveUsage(data)
+    if (reconcileUsage(data, existing, archivedNames(archiveFolders()))) saveUsage(data)
   } catch { /* best-effort */ }
 }
 
@@ -379,18 +380,22 @@ function pickEvolutionCandidate(): string | null {
 // Nudge state — per-session "did we nudge? did we record outcome?"
 // ────────────────────────────────────────────────────────────────────────────
 
-type NudgeState = {
-  sessions: Record<string, {
-    tool_calls: number
-    file_edits: number
-    nudged_at: string | null
-    last_nudge_tool_calls: number
-    last_file_edit_ts: string | null
-    devlog_nudged_at: string | null
-    outcome_recorded: boolean
-    skills_used: string[]
-    last_updated: string
-  }>
+type NudgeState = { sessions: Record<string, SessionState> }
+
+function newSessionState(): SessionState {
+  return {
+    tool_calls: 0,
+    file_edits: 0,
+    nudged_at: null,
+    last_nudge_tool_calls: 0,
+    last_file_edit_ts: null,
+    devlog_nudged_at: null,
+    outcome_recorded: false,
+    skills_used: [],
+    last_updated: nowIso(),
+    seg_start: null,
+    last_activity_quiet: null,
+  }
 }
 
 function loadNudge(): NudgeState {
@@ -403,41 +408,19 @@ function saveNudge(data: NudgeState): void {
   writeJSONAtomic(NUDGE_PATH, data)
 }
 
-function getSessionState(sessionId: string): NudgeState["sessions"][string] {
+function getSessionState(sessionId: string): SessionState {
   const data = loadNudge()
   if (!data.sessions[sessionId]) {
-    data.sessions[sessionId] = {
-      tool_calls: 0,
-      file_edits: 0,
-      nudged_at: null,
-      last_nudge_tool_calls: 0,
-      last_file_edit_ts: null,
-      devlog_nudged_at: null,
-      outcome_recorded: false,
-      skills_used: [],
-      last_updated: nowIso(),
-    }
+    data.sessions[sessionId] = newSessionState()
     saveNudge(data)
   }
   return data.sessions[sessionId]
 }
 
-function updateSessionState(sessionId: string, patch: Partial<NudgeState["sessions"][string]>): void {
+function updateSessionState(sessionId: string, patch: Partial<SessionState>): void {
   try {
     const data = loadNudge()
-    if (!data.sessions[sessionId]) {
-      data.sessions[sessionId] = {
-        tool_calls: 0,
-        file_edits: 0,
-        nudged_at: null,
-        last_nudge_tool_calls: 0,
-        last_file_edit_ts: null,
-        devlog_nudged_at: null,
-        outcome_recorded: false,
-        skills_used: [],
-        last_updated: nowIso(),
-      }
-    }
+    if (!data.sessions[sessionId]) data.sessions[sessionId] = newSessionState()
     Object.assign(data.sessions[sessionId], patch, { last_updated: nowIso() })
     // prune old sessions (keep most recent 200)
     const entries = Object.entries(data.sessions)
@@ -472,77 +455,58 @@ function backupSkill(filePath: string): string | null {
   } catch { /* best-effort */ return null }
 }
 
-function validateSkillFrontmatter(filePath: string): { ok: boolean; error?: string } {
-  try {
-    let content = fs.readFileSync(filePath, "utf-8")
-    // Strip UTF-8 BOM (EF BB BF → U+FEFF when decoded) — some editors emit
-    // it, and `content.startsWith("---")` returns false if BOM is present,
-    // causing every BOM-prefixed SKILL.md to be rejected and rolled back.
-    if (content.charCodeAt(0) === 0xFEFF) content = content.slice(1)
-    if (!content.startsWith("---")) {
-      return { ok: false, error: "Missing YAML frontmatter opening `---`" }
-    }
-    const end = content.indexOf("\n---", 3)
-    if (end < 0) {
-      return { ok: false, error: "Missing YAML frontmatter closing `---`" }
-    }
-    const fm = content.slice(3, end)
-    if (!/^\s*name\s*:\s*\S+/m.test(fm)) {
-      return { ok: false, error: "Frontmatter missing `name:`" }
-    }
-    if (!/^\s*description\s*:\s*\S+/m.test(fm)) {
-      return { ok: false, error: "Frontmatter missing `description:`" }
-    }
-    const nameMatch = fm.match(/^\s*name\s*:\s*"?([^\s"]+)"?/m)
-    if (nameMatch) {
-      const n = nameMatch[1]
-      if (n.length > 64) return { ok: false, error: `name too long (${n.length} > 64)` }
-      if (/--/.test(n) && /(^-|-$|--)/.test(n)) {
-        return { ok: false, error: `name has invalid hyphens: ${n}` }
-      }
-    }
-    const sizeKB = Buffer.byteLength(content, "utf-8") / 1024
-    if (sizeKB > 30) {
-      return { ok: false, error: `SKILL.md too large (${sizeKB.toFixed(1)}KB > 30KB)` }
-    }
-    return { ok: true }
-  } catch (e: any) {
-    return { ok: false, error: `validate error: ${e?.message ?? String(e)}` }
-  }
+function readText(file: string): string | null {
+  try { return fs.readFileSync(file, "utf-8") } catch { return null }
 }
 
-function rollbackSkill(filePath: string, backupPath: string | null): "restored" | "restored-stale" | "left-in-place" {
+/** Learned-skills inventory for the similarity gate (one pass over skills/). */
+function inventory(): SkillFacts[] {
+  const usage = loadUsage()
+  const out: SkillFacts[] = []
   try {
-    if (backupPath && fs.existsSync(backupPath)) {
-      fs.copyFileSync(backupPath, filePath)
-      return "restored"
+    for (const entry of fs.readdirSync(SKILLS_DIR)) {
+      if (entry.startsWith(".")) continue
+      const text = readText(path.join(SKILLS_DIR, entry, "SKILL.md"))
+      if (text === null) continue
+      const rec = usage[entry] as UsageRecord | undefined
+      out.push(factsFromText(entry, text, hasProvenanceMarker(text), rec?.use_count ?? 0, !!rec?.pinned))
     }
-    // The .before hook may not have fired (e.g. args shape mismatch), so
-    // backupsThisCall has nothing. Fall back to the newest retained backup
-    // for this skill before giving up.
-    const name = skillNameFromPath(filePath)
-    if (name) {
-      try {
-        const prefix = `${name}.`
-        const all = fs.readdirSync(BACKUP_DIR)
-          .filter((f: string) => f.startsWith(prefix) && f.endsWith(".SKILL.md"))
-          .sort()
-        const newest = all[all.length - 1]
-        if (newest) {
-          fs.copyFileSync(path.join(BACKUP_DIR, newest), filePath)
-          return "restored-stale"
-        }
-      } catch { /* fall through */ }
-    }
-    // NEVER unlink. The pre-fix code deleted the file here on the assumption
-    // that "no backup == this was a create", but a silent .before failure
-    // turns every edit into that path and destroyed a whole SKILL.md
-    // (2026-08-17 incident). An invalid file keeps its content recoverable;
-    // a deleted file does not.
-    return "left-in-place"
-  } catch {
-    return "left-in-place"
+  } catch { /* dir missing */ }
+  return out
+}
+
+/**
+ * Checks for content about to be written to `file` (before-hook for write /
+ * apply_patch Add / edit-create). Throws SisBlockError; nothing is written yet.
+ */
+function precheckContent(file: string, content: string): void {
+  const existed = fs.existsSync(file)
+  const name = skillNameFromPath(file) ?? "unknown"
+  const prev = existed ? readText(file) : null
+  const v = validateSkillText(content, { isNew: !existed, previousText: prev })
+  if (!v.ok) {
+    throw new SisBlockError(
+      `[self-improving-skills] SKILL.md가 규칙에 맞지 않아 쓰지 않았습니다: ${v.error}. ` +
+      `고쳐서 다시 쓰세요 (새 스킬: description ${DESC_CAP_NEW}자·본문 ${BODY_CAP_NEW}자 이하, 긴 내용은 references/ 로).`
+    )
   }
+  if (existed) return
+  const gate = gateNewSkill(name, content, inventory(), MAX_LEARNED)
+  if (!gate) return
+  let kept = ""
+  try { kept = saveCandidate(CANDIDATES_DIR, name, content) } catch { /* keep going */ }
+  const keptNote = kept ? ` 작성하려던 내용은 ${kept} 에 보관했습니다.` : ""
+  if (gate.kind === "duplicate") {
+    throw new SisBlockError(
+      `[self-improving-skills] 비슷한 기존 스킬 '${gate.of}' 가 있어 새 스킬 '${name}' 을 만들지 않았습니다 ` +
+      `(${gate.reason} 유사도 ${gate.score}). 그 스킬(${path.join(SKILLS_DIR, gate.of, "SKILL.md")})을 patch 하세요. ` +
+      `이름을 바꿔 다시 만들지 마세요.${keptNote}`
+    )
+  }
+  throw new SisBlockError(
+    `[self-improving-skills] 학습 스킬이 이미 ${gate.count}개로 상한(${gate.max})에 닿아 새 스킬 '${name}' 을 만들지 않았습니다. ` +
+    `기존 스킬을 patch 하거나 사용자에게 후보로 알리세요.${keptNote}`
+  )
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -575,12 +539,22 @@ function saveCurator(s: CuratorState): void {
 }
 
 const DISTILL_PROCEDURE = [
+  "WRITING NOTHING IS THE DEFAULT. Most sessions teach nothing a future session needs, and a library that grows on every turn stops being findable.",
+  "A wrong, noisy or redundant skill is worse than no skill. Capture only durable, reusable, class-level knowledge, and only when a bar below is cleared.",
+  "",
   "DECISION PROCEDURE — follow in order, prefer the earliest that applies:",
   "",
-  "STEP 1 — Patch a directly-relevant existing skill if one fits (Edit its SKILL.md).",
+  "STEP 0 — Patch the skill that was in play: a learned skill loaded this session (skill tool or a read of its SKILL.md) that covers this domain.",
+  "STEP 1 — Patch a directly-relevant existing skill if one fits (edit its SKILL.md). See `neighbours` below.",
   "STEP 2 — Otherwise, patch a broader 'umbrella' skill if a class-level one exists.",
   "STEP 3 — Add a supporting file (references/, templates/, scripts/) under an existing skill if the knowledge is bulky.",
-  "STEP 4 — Create a NEW class-level skill ONLY as a last resort. Check ~/.config/opencode/skills/ for collisions first.",
+  "STEP 4 — Create a NEW class-level skill ONLY as a last resort, and only if one of these bars is cleared:",
+  "  (a) the user corrected the approach and that correction binds a whole class of task;",
+  "  (b) a skill loaded this session turned out wrong or stale and the fix does not fit inside it;",
+  "  (c) the technique is durable and class-level and no existing skill could hold it as a section.",
+  "  Say in your report which bar was cleared. If `library.learned` has reached `library.max`, do not create — patch, or report the technique as a candidate for the user.",
+  "  Check ~/.config/opencode/skills/ and ~/.config/opencode/self-improve/archive/ for name collisions first.",
+  "  A new skill that is too similar to an existing one is blocked and kept in ~/.config/opencode/self-improve/candidates/ — patch the existing skill instead of renaming and retrying.",
   "",
   "ANTI-PATTERNS — do NOT capture:",
   "  - One-off task narratives ('how I fixed the build on date X').",
@@ -591,7 +565,7 @@ const DISTILL_PROCEDURE = [
   "SKILL.md FORMAT:",
   "  ---",
   "  name: <lowercase-hyphenated, class-level, <=64 chars>",
-  "  description: <third-person situation match, <=500 chars, slightly pushy>",
+  "  description: <ONE sentence, <=300 chars, third person, naming the single situation that triggers it>",
   "  metadata:",
   "    provenance: self-improving-skills",
   "    origin: distilled",
@@ -601,8 +575,11 @@ const DISTILL_PROCEDURE = [
   "  ## The technique",
   "  ## Gotchas",
   "",
-  "After writing: confirm frontmatter is valid (the tool.execute.after hook will roll back on failure).",
-  "Report in ONE line: patched vs created, the skill name, the one-line technique.",
+  "LIMITS for a NEW skill (a violation is refused before the file is written): description <=300 characters (count them yourself), body <=20,000 characters (frontmatter excluded; move bulk to references/).",
+  "An existing skill whose description is already over 300 characters may not grow it.",
+  "",
+  "After writing: confirm frontmatter is valid (the tool.execute hooks refuse or roll back on failure).",
+  "Report in ONE line: patched vs created (and which bar), the skill name, the one-line technique.",
 ].join("\n")
 
 const GEPA_PROCEDURE = [
@@ -643,15 +620,26 @@ const GEPA_PROCEDURE = [
 // Plugin export
 // ────────────────────────────────────────────────────────────────────────────
 
-export const SelfImprovingSkills: Plugin = async ({ client }) => {
+export const SelfImprovingSkills: Plugin = async ({ client, directory }) => {
   ensureDirs()
+  const baseDir = directory || process.cwd()
 
   // In-memory per-session counters (also persisted in nudge_state.json)
   const counters: Record<string, { tool_calls: number; file_edits: number }> = {}
-  // Track which SKILL.md backups we made this call, so .after can roll back
-  const backupsThisCall: Record<string, string | null> = {}
+  // Per-call record of SKILL.md targets: did the file exist before, and its backup
+  type Pending = { path: string; op: string; existed: boolean | undefined; backup: string | null }
+  const pendingThisCall: Record<string, Pending[]> = {}
 
-  function bumpCounters(sessionId: string, tool: string, _args: any): void {
+  function debugLog(entry: Record<string, unknown>): void {
+    if (!DEBUG) return
+    try {
+      const dir = path.join(STATE_DIR, "logs")
+      fs.mkdirSync(dir, { recursive: true })
+      fs.appendFileSync(path.join(dir, "plugin-debug.log"), JSON.stringify({ ts: nowIso(), ...entry }) + "\n")
+    } catch { /* best-effort */ }
+  }
+
+  function bumpCounters(sessionId: string, tool: string): void {
     if (!counters[sessionId]) {
       const persisted = getSessionState(sessionId)
       counters[sessionId] = {
@@ -663,6 +651,66 @@ export const SelfImprovingSkills: Plugin = async ({ client }) => {
     if (EDIT_TOOLS.has(tool)) {
       counters[sessionId].file_edits++
     }
+  }
+
+  /** SKILL.md targets named by an edit-type tool call (absolute paths). */
+  function editTargets(tool: string, args: any): { path: string; op: string; content?: string }[] {
+    if (!args) return []
+    let list: { path: string; op: string; content?: string }[] = []
+    if (tool === "apply_patch") {
+      list = parsePatchTargets(String(args.patchText ?? args.patch ?? ""), baseDir)
+    } else {
+      const fp = args.filePath ?? args.file_path
+      if (typeof fp !== "string" || !fp) return []
+      const abs = path.resolve(baseDir, fp)
+      if (tool === "write") {
+        list = [{ path: abs, op: "write", content: typeof args.content === "string" ? args.content : undefined }]
+      } else {
+        // edit with an empty oldString creates the file from newString
+        const create = args.oldString === "" && typeof args.newString === "string"
+        list = [{ path: abs, op: "update", content: create ? args.newString : undefined }]
+      }
+    }
+    return list.filter((t) => isSkillPath(t.path))
+  }
+
+  function setQuiet(sid: string): void {
+    updateSessionState(sid, { last_activity_quiet: true })
+  }
+
+  /** Validates one target; returns an error message (after rollback) or null. Never throws. */
+  async function validateAfter(p: Pending): Promise<string | null> {
+    if (!fs.existsSync(p.path)) return null // deleted, or moved away by apply_patch
+    const text = readText(p.path)
+    const name = skillNameFromPath(p.path)
+    const prev = p.backup ? readText(p.backup) : null
+    const v = text === null ? { ok: false, error: "unreadable" } : validateSkillText(text, { isNew: p.existed === false, previousText: prev })
+    if (!v.ok) {
+      const outcome = rollbackSkill(p.path, p.backup, p.existed, CANDIDATES_DIR, BACKUP_DIR)
+      try {
+        await client.app.log({
+          body: {
+            service: "self-improving-skills",
+            level: "error",
+            message: `Rollback (${outcome}) for ${name ?? "skill"}: ${v.error}`,
+          },
+        })
+      } catch { /* logging best-effort */ }
+      const where = outcome === "moved-to-candidates"
+        ? `The new file was moved to ${CANDIDATES_DIR} (nothing deleted, no older skill restored). `
+        : ""
+      return (
+        `[self-improving-skills] SKILL.md validation failed for ${name ?? p.path} (${v.error}). ` +
+        `Rollback outcome: ${outcome}. ${where}` +
+        `Fix the content (new skill: description <=${DESC_CAP_NEW} chars, body <=${BODY_CAP_NEW} chars — move detail to references/) and try again.`
+      )
+    }
+    if (text !== null && name) {
+      const distilled = /origin\s*:\s*distilled/.test(text.slice(0, 2048))
+      bumpUsage(name, "patch", { distilled })
+      forgetMissingUsage(learnedSkillNames())
+    }
+    return null
   }
 
   return {
@@ -679,7 +727,8 @@ export const SelfImprovingSkills: Plugin = async ({ client }) => {
           "복잡한 작업·까다로운 디버깅·새 기법 발견을 끝냈고 그것이 재사용 가능하다면, " +
           "`skill` 도구로 `skill-distiller` 스킬을 로드해 절차를 따르거나 " +
           "`distill_skill` 커스텀 툴을 호출해 증류를 트리거하세요. " +
-          "결과는 ~/.config/opencode/skills/<name>/SKILL.md 로 저장됩니다."
+          "쓰지 않는 것이 기본입니다 — 대부분의 세션은 스킬로 남길 것이 없습니다. " +
+          "저장 위치는 ~/.config/opencode/skills/<name>/SKILL.md 입니다."
         )
         lines.push(
           "학습 스킬을 사용하다가 낡았거나 틀린 내용을 발견하면 시키기를 기다리지 말고 " +
@@ -699,8 +748,8 @@ export const SelfImprovingSkills: Plugin = async ({ client }) => {
           if (ageDays >= CURATE_INTERVAL_DAYS) {
             lines.push(
               `[큐레이터] 마지막 정리 후 ${Math.floor(ageDays)}일 경과 — ` +
-              "`curator_status` 툴로 현황을 보거나 사용자에게 `/curate-skills` " +
-              "실행을 제안하세요 (stale/archive 대상 식별)."
+              "`curator_status` 도구로 stale/archive 후보를 확인하고, 사용자 확인을 받은 뒤 " +
+              "후보 스킬 폴더를 ~/.config/opencode/self-improve/archive/ 로 옮기세요."
             )
           }
         }
@@ -749,7 +798,7 @@ export const SelfImprovingSkills: Plugin = async ({ client }) => {
     "experimental.chat.messages.transform": async (_input, output) => {
       try {
         if (output.messages.length === 0) return
-        const target = pickNudgeTarget(loadNudge().sessions, null)
+        const target = pickNudgeTarget(loadNudge().sessions, null, NUDGE_CFG, Date.now())
         if (!target) return
         const last = output.messages[output.messages.length - 1]
         const sid = target.sid
@@ -777,65 +826,53 @@ export const SelfImprovingSkills: Plugin = async ({ client }) => {
             },
           ],
         })
+        // A nudge starts a new segment: the next one needs fresh work.
         updateSessionState(sid, {
           nudged_at: nowIso(),
           last_nudge_tool_calls: target.s.tool_calls,
+          seg_start: resetSegment(target.s),
         })
       } catch {
         // best-effort — never break the chat
       }
     },
 
-    // ── Backup before SKILL.md edits ──────────────────────────────────────
+    // ── Pre-check + backup before SKILL.md edits ──────────────────────────
+    // Intentional blocks are SisBlockError (rethrown); every other error is swallowed.
     "tool.execute.before": async (input, output) => {
       try {
-        try {
-          const debugLogPath = path.join(STATE_DIR, "logs", "plugin-debug.log")
-          fs.appendFileSync(debugLogPath, JSON.stringify({
-            ts: new Date().toISOString(),
-            hook: "tool.execute.before",
-            tool: input.tool,
-            output_args_keys: output?.args ? Object.keys(output.args) : null,
-          }) + "\n")
-        } catch {}
-
+        debugLog({ hook: "tool.execute.before", tool: input.tool, output_args_keys: output?.args ? Object.keys(output.args) : null })
         if (!EDIT_TOOLS.has(input.tool)) return
         // In the before-hook the SDK passes args via OUTPUT (mutable), not
         // input — reading input.args silently yields undefined and skips the
         // backup entirely (2026-08-17 data-loss root cause).
         const args = output?.args ?? (input as any).args
-        const fp = args?.filePath as string | undefined
-        if (!fp || !isSkillPath(fp)) return
-        backupsThisCall[input.callID] = backupSkill(fp)
-        const name = skillNameFromPath(fp)
-        if (name) bumpUsage(name, "view")
-      } catch {
-        // best-effort — never block the tool
+        const targets = editTargets(input.tool, args)
+        if (targets.length === 0) return
+        // Refuse bad content before anything is written (throw = tool does not run).
+        for (const t of targets) {
+          if (t.content !== undefined) precheckContent(t.path, t.content)
+        }
+        pendingThisCall[input.callID] = targets.map((t) => {
+          const existed = fs.existsSync(t.path)
+          return { path: t.path, op: t.op, existed, backup: existed ? backupSkill(t.path) : null }
+        })
+      } catch (e) {
+        if (e instanceof SisBlockError) throw e
+        // best-effort — never block the tool on internal errors
       }
     },
 
     // ── Validate after SKILL.md edits + count all tool calls ──────────────
     "tool.execute.after": async (input, _output) => {
       try {
-        try {
-          const debugLogPath = path.join(STATE_DIR, "logs", "plugin-debug.log")
-          const rawSid = (input as any)?.sessionID
-          fs.appendFileSync(debugLogPath, JSON.stringify({
-            ts: new Date().toISOString(),
-            tool: input.tool,
-            sessionID: rawSid,
-            sessionID_type: typeof rawSid,
-            sessionID_length: typeof rawSid === "string" ? rawSid.length : null,
-            input_keys: Object.keys(input),
-            metadata_keys: (input as any)?.metadata ? Object.keys((input as any).metadata) : [],
-          }) + "\n")
-        } catch {}
+        debugLog({ hook: "tool.execute.after", tool: input.tool, sessionID: (input as any)?.sessionID })
 
         // opencode 1.17+ sometimes passes undefined/truncated sessionID;
         // resolveSessionId (module-scope helper) handles multiple sources.
         const sid = resolveSessionId(input)
 
-        bumpCounters(sid, input.tool, input.args)
+        bumpCounters(sid, input.tool)
         const c = counters[sid]
         if (c) {
           updateSessionState(sid, {
@@ -844,9 +881,27 @@ export const SelfImprovingSkills: Plugin = async ({ client }) => {
           })
         }
 
+        // The distiller / curator working on the library is maintenance, not
+        // use: stop counting skill reads until the next idle. distill_skill
+        // also starts a new nudge segment.
+        if (input.tool === "distill_skill" || input.tool === "curator_status") {
+          if (input.tool === "distill_skill") {
+            const st = getSessionState(sid)
+            updateSessionState(sid, { seg_start: resetSegment(st), last_activity_quiet: true })
+          } else {
+            setQuiet(sid)
+          }
+        }
+
         if (input.tool === "skill" && typeof input.args?.name === "string") {
           const learned = learnedSkillNames()
           const name = input.args.name
+          if (BUNDLED_SKILLS.has(name)) {
+            setQuiet(sid)
+            if (name === "skill-distiller") {
+              updateSessionState(sid, { seg_start: resetSegment(getSessionState(sid)) })
+            }
+          }
           if (learned.has(name)) {
             bumpUsage(name, "use")
             const state = getSessionState(sid)
@@ -859,43 +914,48 @@ export const SelfImprovingSkills: Plugin = async ({ client }) => {
           }
         }
 
+        // Opening a SKILL.md with `read` counts as a view (edits do not).
+        if (input.tool === "read") {
+          const fp = input.args?.filePath
+          if (typeof fp === "string") {
+            const abs = path.resolve(baseDir, fp)
+            const name = skillNameFromPath(abs)
+            if (name && !getSessionState(sid).last_activity_quiet) bumpUsage(name, "view")
+          }
+        }
+
         if (EDIT_TOOLS.has(input.tool)) {
           updateSessionState(sid, { last_file_edit_ts: nowIso(), devlog_nudged_at: null })
         }
 
-        // Validate SKILL.md after edit/write
+        // Validate SKILL.md targets after edit/write/apply_patch
         if (EDIT_TOOLS.has(input.tool)) {
-          const fp = input.args?.filePath as string | undefined
-          if (fp && isSkillPath(fp)) {
-            const v = validateSkillFrontmatter(fp)
-            const name = skillNameFromPath(fp)
-            if (!v.ok) {
-              const outcome = rollbackSkill(fp, backupsThisCall[input.callID] ?? null)
-              try {
-                await client.app.log({
-                  body: {
-                    service: "self-improving-skills",
-                    level: "error",
-                    message: `Rollback (${outcome}) for ${name ?? "skill"}: ${v.error}`,
-                  },
-                })
-              } catch { /* logging best-effort */ }
-              // Throw to surface the failure to the agent
-              throw new Error(
-                `[self-improving-skills] SKILL.md validation failed (${v.error}). ` +
-                `Rollback outcome: ${outcome}. ` +
-                `Fix the content (keep it under 30KB — move detail to references/) and try again.`
-              )
-            }
-            // Valid — bump patch_count, forget-missing cleanup, prune marker
-            if (name) {
-              bumpUsage(name, "patch")
-              forgetMissingUsage(learnedSkillNames())
-            }
+          const pend = pendingThisCall[input.callID]
+          // No record = the before hook did not run; treat the files as existing.
+          const list: Pending[] = pend ?? editTargets(input.tool, input.args).map((t) => ({
+            path: t.path, op: t.op, existed: undefined, backup: null,
+          }))
+          let anyLearnedOk = false
+          const errors: string[] = []
+          for (const p of list) {
+            let err: string | null = null
+            try {
+              err = await validateAfter(p)
+              if (err) errors.push(err)
+            } catch { /* internal error on one target must not skip the others */ }
+            const text = !err && fs.existsSync(p.path) ? readText(p.path) : null
+            if (text !== null && hasProvenanceMarker(text)) anyLearnedOk = true
           }
+          if (anyLearnedOk) {
+            updateSessionState(sid, { seg_start: resetSegment(getSessionState(sid)) })
+          }
+          if (errors.length > 0) throw new SisBlockError(errors.join("\n"))
         }
+      } catch (e) {
+        if (e instanceof SisBlockError) throw e
+        // best-effort — internal errors never surface to the agent
       } finally {
-        delete backupsThisCall[input.callID]
+        delete pendingThisCall[input.callID]
       }
     },
 
@@ -912,7 +972,7 @@ export const SelfImprovingSkills: Plugin = async ({ client }) => {
       const eventType = event.type as string
       if (eventType === "session.idle" || eventType === "session.end") {
         // Free per-session in-memory state to prevent unbounded growth of
-        // counters / backupsThisCall over the plugin's lifetime.
+        // counters / pendingThisCall over the plugin's lifetime.
         if (sessionId) {
           delete counters[sessionId]
         }
@@ -921,6 +981,10 @@ export const SelfImprovingSkills: Plugin = async ({ client }) => {
       if (eventType !== "session.idle") return
       if (!sessionId || typeof sessionId !== "string") return
       try {
+        // Reads are counted as views again from the next turn on.
+        if (loadNudge().sessions[sessionId]?.last_activity_quiet) {
+          updateSessionState(sessionId, { last_activity_quiet: false })
+        }
         const state = getSessionState(sessionId)
         if (state.outcome_recorded) return
         const used = state.skills_used ?? []
@@ -977,16 +1041,47 @@ export const SelfImprovingSkills: Plugin = async ({ client }) => {
         async execute(args, context) {
           const learned = learnedSkillNames()
           const existing = Array.from(learned).sort()
-          const transcriptHint = `This session's transcript can be read via session_read/session_messages using sessionID ${context.sessionID ?? "(unknown)"}.`
+          const sid = context.sessionID
+          const transcriptHint = `This session's transcript can be read via session_read/session_messages using sessionID ${sid ?? "(unknown)"}.`
+          const inv = inventory()
+          // Neighbours: learned skills whose name/description tokens show up in the recent conversation.
+          let neighbours: unknown[] = []
+          let neighboursNote: string | null = null
+          try {
+            if (!sid) throw new Error("no sessionID")
+            const resp: any = await (client as any).session.messages({ path: { id: sid }, query: { limit: 30 } })
+            const msgs = (resp?.data ?? resp ?? []) as Array<{ parts?: any[] }>
+            const text = msgs
+              .flatMap((m) => m?.parts ?? [])
+              .filter((p) => p?.type === "text" && typeof p?.text === "string")
+              .map((p) => p.text as string)
+              .join("\n")
+            if (!text) {
+              neighboursNote = "no text in the last 30 messages"
+            } else {
+              neighbours = relevantToText(text, inv, 15).map((f) => ({
+                name: f.name,
+                description: f.description,
+                use_count: f.useCount ?? 0,
+                learned: f.provenance,
+              }))
+            }
+          } catch (e: any) {
+            neighboursNote = `could not read session messages: ${String(e?.message ?? e).slice(0, 120)}`
+          }
           return {
             output: JSON.stringify({
               distilled_skill_directory: SKILLS_DIR,
               existing_learned_skills: existing,
               existing_count: existing.length,
+              neighbours,
+              ...(neighboursNote ? { neighbours_note: neighboursNote } : {}),
+              library: { learned: learnedCount(inv), max: MAX_LEARNED },
+              caps: { new_description_chars: DESC_CAP_NEW, new_body_chars: BODY_CAP_NEW },
               procedure: DISTILL_PROCEDURE,
               transcript_hint: transcriptHint,
               user_hint: args.context ?? null,
-              note: "If nothing meets the bar, write nothing and tell the user why in one line. Declining is a valid, common outcome.",
+              note: "Writing nothing is the default. If nothing meets the bar, write nothing and tell the user why in one line.",
             }, null, 2),
           }
         },
@@ -994,18 +1089,23 @@ export const SelfImprovingSkills: Plugin = async ({ client }) => {
 
       curator_status: tool({
         description:
-          "Show the current state of the learned-skill library: usage counts, idle/stale/archived statuses, " +
-          "and candidates for curation (archival of unused skills). Use when reviewing skill health or before /curate-skills.",
+          "Show the state of the learned-skill library: usage counts, idle days, and stale/archive candidates " +
+          "(30/45 days idle; 60/90 if used 3+ times; user-authored, pinned and bundled skills excluded). " +
+          "Archiving is done by moving the skill folder to the archive folder after the user confirms.",
         args: {},
         async execute() {
-          const data = loadUsage()
           const learned = learnedSkillNames()
           forgetMissingUsage(learned)
+          const data = loadUsage()
+          const now = Date.now()
           const rows: any[] = []
+          const forCandidates: { name: string; rec: Partial<UsageRecord> }[] = []
           for (const name of Array.from(learned).sort()) {
-            const rec = (data[name] as UsageRecord) ?? emptyUsageRecord()
-            const last = rec.last_used_at ?? rec.last_viewed_at ?? rec.created_at
-            const idleDays = last ? Math.floor((Date.now() - Date.parse(last)) / 86_400_000) : null
+            const stored = data[name] as UsageRecord | undefined
+            const rec: UsageRecord = stored && typeof stored === "object" && "use_count" in stored
+              ? stored
+              : { ...emptyUsageRecord(), created_by: seedCreatedBy(name) }
+            forCandidates.push({ name, rec })
             rows.push({
               name,
               state: rec.state ?? "active",
@@ -1013,21 +1113,29 @@ export const SelfImprovingSkills: Plugin = async ({ client }) => {
               view: rec.view_count ?? 0,
               patch: rec.patch_count ?? 0,
               created_by: rec.created_by ?? "user",
-              idle_days: idleDays,
+              idle_days: idleDays(rec, now),
               pinned: !!rec.pinned,
             })
           }
+          const cands = curatorCandidates(forCandidates, now)
           const cur = loadCurator()
+          const stamp = nowIso().replace(/[-:]/g, "")
           return {
             output: JSON.stringify({
               total_learned: learned.size,
               curator_last_run: cur.last_run,
               curator_run_count: cur.run_count,
               skills: rows,
+              stale_candidates: cands.filter((c) => c.action === "stale"),
+              archive_candidates: cands.filter((c) => c.action === "archive"),
+              archive_dir: ARCHIVE_DIR,
               backup_dir: BACKUP_DIR,
               hint: rows.length === 0
                 ? "No learned skills yet. Run `distill_skill` after complex work to create one."
-                : "Stale (>30d idle) or archived skills can be cleaned up via /curate-skills.",
+                : cands.some((c) => c.action === "archive")
+                  ? `Show the archive candidates to the user. Only after the user confirms, move each skill folder to ${ARCHIVE_DIR}/<name> ` +
+                    `(if that name exists there, use <name>.${stamp}) — move, never delete. Stale candidates only need a look: patch or keep.`
+                  : "No archive candidates. Stale candidates (if any) only need a look: patch or keep.",
             }, null, 2),
           }
         },
@@ -1172,48 +1280,6 @@ function resolveSessionId(inp: any): string {
     process.env.SESSION_ID
   if (typeof envSid === "string" && envSid.length >= 8) return envSid
   return "_unknown_session"
-}
-
-// ── Nudge target resolution (shared by delivery channels) ─────────────────
-// currentSid null/"_unknown_session" (messages.transform gets no sessionID)
-// → fall back to most recently active qualifying session (30min window).
-type NudgeTarget = { sid: string; s: NudgeState["sessions"][string] }
-
-function pickNudgeTarget(
-  sessions: NudgeState["sessions"],
-  currentSid: string | null,
-): NudgeTarget | null {
-  if (currentSid && currentSid !== "_unknown_session") {
-    const my = sessions[currentSid]
-    if (my && my.tool_calls >= DISTILL_THRESHOLD && my.file_edits >= MIN_FILE_EDITS) {
-      const sinceLast = my.tool_calls - (my.last_nudge_tool_calls ?? 0)
-      if (!my.nudged_at || sinceLast >= RENUDGE_INTERVAL) {
-        return { sid: currentSid, s: my }
-      }
-    }
-    return null
-  }
-  const cutoff = Date.now() - 30 * 60 * 1000
-  const recent = Object.entries(sessions)
-    .filter(([, s]) => {
-      if (s.tool_calls < DISTILL_THRESHOLD || s.file_edits < MIN_FILE_EDITS) return false
-      if (Date.parse(s.last_updated) < cutoff) return false
-      const sinceLast = s.tool_calls - (s.last_nudge_tool_calls ?? 0)
-      return !s.nudged_at || sinceLast >= RENUDGE_INTERVAL
-    })
-    .sort(([, a], [, b]) => Date.parse(b.last_updated) - Date.parse(a.last_updated))
-  return recent.length > 0 ? { sid: recent[0][0], s: recent[0][1] } : null
-}
-
-function buildNudgeText(t: NudgeTarget): string {
-  return (
-    "[SYSTEM REMINDER - SELF-IMPROVEMENT NUDGE]\n" +
-    `세션 ${t.sid.slice(0, 12)}…에서 도구 호출 ${t.s.tool_calls}회·파일 편집 ${t.s.file_edits}회 ` +
-    "누적됐고 아직 스킬로 증류되지 않았습니다. 지금 이 턴에서 반드시 응답하세요:\n" +
-    "- 재사용 가능한 기법이 있다면 → `distill_skill` 툴 호출 또는 `skill-distiller` 스킬 로드\n" +
-    "- 일회성 작업이라면 → 사용자에게 한 줄로 근거를 남기고 넘어감\n" +
-    "- 조용히 무시하는 것은 금지 (AGENTS.md 셀프개선 규칙)"
-  )
 }
 
 function resolveEventSessionId(event: any): string | null {
