@@ -176,3 +176,26 @@ MIT — same as both upstream repos.
 - [`UniM0cha/claude-self-improving-skills`](https://github.com/UniM0cha/claude-self-improving-skills) (이정윤 / samton-inc) — the original acquisition + curator loop for Claude Code
 - [`okdk7788/skill-evolution`](https://github.com/okdk7788/skill-evolution) — the GEPA-style evolution companion for Claude Code
 - [Nous Research Hermes Agent](https://hermes-agent.org/) — the conceptual source for self-evolving agents with DSPy + GEPA
+
+## OpenCode V2
+
+OpenCode V2 replaced the V1 plugin hooks (`experimental.chat.*.transform`,
+`tool.execute.*`, `event`) with `setup(ctx)` and domain hooks. The V2 adapter
+lives in `index-v2.ts` and exposes the same loop through:
+
+- `session.hook("experimental.step")` for the advisory and nudge messages
+- `tool.hook("execute.before" / "execute.after")` for backup, validation and telemetry
+- `session.hook("experimental.idle")` for outcome recording
+- `tool.transform` for the five custom tools
+
+Storage, validation, similarity and evolution logic is shared with the V1
+entrypoint. To load it on OpenCode V2, point the plugin entry at the `./v2`
+export (or directly at `index-v2.ts`):
+
+```jsonc
+{
+  "plugins": ["self-improving-skills/v2"]
+}
+```
+
+V1 entrypoint (`index.ts`) is unchanged.

@@ -6,7 +6,8 @@
   "main": "./index.ts",
   "exports": {
     ".": "./index.ts",
-    "./default": "./index.ts"
+    "./default": "./index.ts",
+    "./v2": "./index-v2.ts"
   },
   "keywords": [
     "opencode-plugin",
@@ -19,11 +20,13 @@
   "license": "MIT",
   "scripts": {
     "test": "node --test test/*.test.ts",
-    "typecheck": "tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 --allowImportingTsExtensions --skipLibCheck --types node index.ts"
+    "typecheck": "tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 --allowImportingTsExtensions --skipLibCheck --types node index.ts",
+    "typecheck:v2": "tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 --allowImportingTsExtensions --skipLibCheck --types node index-v2.ts"
   },
   "author": "",
   "devDependencies": {
     "@opencode-ai/plugin": "^1.19.6",
+    "@opencode/plugin": "^2.6.6",
     "@types/node": "^26.6.11",
     "typescript": "^7.0.2"
   }

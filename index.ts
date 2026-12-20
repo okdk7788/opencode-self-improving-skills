@@ -77,54 +77,54 @@ import { factsFromText, learnedCount, relevantToText, type SkillFacts } from "./
 // Constants
 // ────────────────────────────────────────────────────────────────────────────
 
-const HOME = os.homedir()
-const SKILLS_DIR = path.join(HOME, ".config", "opencode", "skills")
-const STATE_DIR = path.join(HOME, ".config", "opencode", "self-improve")
-const USAGE_PATH = path.join(STATE_DIR, "skill_usage.json")
-const OUTCOME_PATH = path.join(STATE_DIR, "skill_outcomes.json")
-const NUDGE_PATH = path.join(STATE_DIR, "nudge_state.json")
-const BACKUP_DIR = path.join(STATE_DIR, "backups")
-const CURATOR_STATE = path.join(STATE_DIR, "curator_state.json")
+export const HOME = os.homedir()
+export const SKILLS_DIR = path.join(HOME, ".config", "opencode", "skills")
+export const STATE_DIR = path.join(HOME, ".config", "opencode", "self-improve")
+export const USAGE_PATH = path.join(STATE_DIR, "skill_usage.json")
+export const OUTCOME_PATH = path.join(STATE_DIR, "skill_outcomes.json")
+export const NUDGE_PATH = path.join(STATE_DIR, "nudge_state.json")
+export const BACKUP_DIR = path.join(STATE_DIR, "backups")
+export const CURATOR_STATE = path.join(STATE_DIR, "curator_state.json")
 // Archive and candidates live OUTSIDE skills/ — opencode scans skills/**/SKILL.md
 // recursively, so anything kept under skills/ would be loaded as a skill again.
-const ARCHIVE_DIR = path.join(STATE_DIR, "archive")
-const CANDIDATES_DIR = path.join(STATE_DIR, "candidates")
-const DEBUG = process.env.SIS_DEBUG === "1"
+export const ARCHIVE_DIR = path.join(STATE_DIR, "archive")
+export const CANDIDATES_DIR = path.join(STATE_DIR, "candidates")
+export const DEBUG = process.env.SIS_DEBUG === "1"
 
 // OpenCode's native patch tool is named `apply_patch`; keep it in the edit
 // counter so the distillation threshold works for real OpenCode sessions.
-const EDIT_TOOLS = new Set(["write", "edit", "apply_patch"])
+export const EDIT_TOOLS = new Set(["write", "edit", "apply_patch"])
 
-function envInt(name: string, def: number): number {
+export function envInt(name: string, def: number): number {
   const v = process.env[name]
   if (!v) return def
   const n = parseInt(v, 10)
   return Number.isFinite(n) ? n : def
 }
 
-const DISTILL_THRESHOLD = envInt("SIS_DISTILL_THRESHOLD", 40)
-const MIN_FILE_EDITS = envInt("SIS_MIN_FILE_EDITS", 3)
-const READONLY_THRESHOLD = envInt("SIS_DISTILL_READONLY_THRESHOLD", 80)
-const MAX_LEARNED = envInt("SIS_MAX_LEARNED_SKILLS", 100)
-const NUDGE_CFG: NudgeConfig = {
+export const DISTILL_THRESHOLD = envInt("SIS_DISTILL_THRESHOLD", 40)
+export const MIN_FILE_EDITS = envInt("SIS_MIN_FILE_EDITS", 3)
+export const READONLY_THRESHOLD = envInt("SIS_DISTILL_READONLY_THRESHOLD", 80)
+export const MAX_LEARNED = envInt("SIS_MAX_LEARNED_SKILLS", 100)
+export const NUDGE_CFG: NudgeConfig = {
   threshold: DISTILL_THRESHOLD,
   minEdits: MIN_FILE_EDITS,
   readonlyThreshold: READONLY_THRESHOLD,
 }
-const CURATE_MIN_SKILLS = envInt("SIS_CURATE_MIN_SKILLS", 8)
-const CURATE_INTERVAL_DAYS = envInt("SIS_CURATE_INTERVAL_DAYS", 7)
+export const CURATE_MIN_SKILLS = envInt("SIS_CURATE_MIN_SKILLS", 8)
+export const CURATE_INTERVAL_DAYS = envInt("SIS_CURATE_INTERVAL_DAYS", 7)
 
 // ────────────────────────────────────────────────────────────────────────────
 // State helpers — atomic JSON I/O
 // ────────────────────────────────────────────────────────────────────────────
 
-function ensureDirs(): void {
+export function ensureDirs(): void {
   for (const d of [STATE_DIR, BACKUP_DIR]) {
     try { fs.mkdirSync(d, { recursive: true }) } catch { /* exists */ }
   }
 }
 
-function readJSON<T>(file: string, fallback: T): T {
+export function readJSON<T>(file: string, fallback: T): T {
   try {
     const raw = fs.readFileSync(file, "utf-8")
     return JSON.parse(raw) as T
@@ -133,7 +133,7 @@ function readJSON<T>(file: string, fallback: T): T {
   }
 }
 
-function writeJSONAtomic(file: string, data: unknown): void {
+export function writeJSONAtomic(file: string, data: unknown): void {
   ensureDirs()
   // Unique tmp name per write — concurrent writers (parallel sessions or
   // parallel tool calls) would otherwise share `.tmp` and clobber each other.
@@ -155,11 +155,11 @@ function writeJSONAtomic(file: string, data: unknown): void {
   }
 }
 
-function nowIso(): string {
+export function nowIso(): string {
   return new Date().toISOString().replace(/\.\d+Z$/, "Z")
 }
 
-function learnedSkillNames(): Set<string> {
+export function learnedSkillNames(): Set<string> {
   const names = new Set<string>()
   try {
     for (const entry of fs.readdirSync(SKILLS_DIR)) {
@@ -173,7 +173,7 @@ function learnedSkillNames(): Set<string> {
   return names
 }
 
-function seedCreatedBy(name: string): "agent" | "user" {
+export function seedCreatedBy(name: string): "agent" | "user" {
   // Mark as "agent" only if the skill's own frontmatter declares distilled
   // provenance. Otherwise default to "user" so hand-authored skills never end
   // up on the auto-archive path just from being observed.
@@ -190,7 +190,7 @@ function seedCreatedBy(name: string): "agent" | "user" {
 // Usage telemetry — skill_usage.json
 // ────────────────────────────────────────────────────────────────────────────
 
-type UsageStore = {
+export type UsageStore = {
   _meta: {
     sessions: Record<string, { last_seen_message: string; t: string }>
     nudges: Record<string, { at_message: string; t: string }>
@@ -198,7 +198,7 @@ type UsageStore = {
   [skill: string]: UsageRecord | any
 }
 
-function emptyUsageRecord(): UsageRecord {
+export function emptyUsageRecord(): UsageRecord {
   return {
     use_count: 0,
     view_count: 0,
@@ -215,7 +215,7 @@ function emptyUsageRecord(): UsageRecord {
   }
 }
 
-function loadUsage(): UsageStore {
+export function loadUsage(): UsageStore {
   const data = readJSON<UsageStore>(USAGE_PATH, {
     _meta: { sessions: {}, nudges: {} },
   })
@@ -225,11 +225,11 @@ function loadUsage(): UsageStore {
   return data
 }
 
-function saveUsage(data: UsageStore): void {
+export function saveUsage(data: UsageStore): void {
   writeJSONAtomic(USAGE_PATH, data)
 }
 
-function bumpUsage(skill: string, kind: "use" | "view" | "patch", opts: { distilled?: boolean } = {}): void {
+export function bumpUsage(skill: string, kind: "use" | "view" | "patch", opts: { distilled?: boolean } = {}): void {
   try {
     // Reject reserved/malicious keys: "_meta" would clobber the store's
     // metadata bag, "__proto__"/"constructor"/"prototype" enable prototype
@@ -249,11 +249,11 @@ function bumpUsage(skill: string, kind: "use" | "view" | "patch", opts: { distil
   } catch { /* best-effort */ }
 }
 
-function archiveFolders(): string[] {
+export function archiveFolders(): string[] {
   return [ARCHIVE_DIR, path.join(SKILLS_DIR, ".archive")]
 }
 
-function forgetMissingUsage(existing: Set<string>): void {
+export function forgetMissingUsage(existing: Set<string>): void {
   try {
     const data = loadUsage()
     if (reconcileUsage(data, existing, archivedNames(archiveFolders()))) saveUsage(data)
@@ -272,7 +272,7 @@ type SkillOutcome = {
   sessions: Record<string, "ok" | "fail" | "pending">
 }
 
-type OutcomeStore = {
+export type OutcomeStore = {
   _meta: {
     version: number
     optimized_at: Record<string, string>
@@ -281,7 +281,7 @@ type OutcomeStore = {
   skills: Record<string, SkillOutcome>
 }
 
-function loadOutcomes(): OutcomeStore {
+export function loadOutcomes(): OutcomeStore {
   const data = readJSON<OutcomeStore>(OUTCOME_PATH, {
     _meta: { version: 1, optimized_at: {}, evolution_nudge_at: {} },
     skills: {},
@@ -293,11 +293,11 @@ function loadOutcomes(): OutcomeStore {
   return data
 }
 
-function saveOutcomes(data: OutcomeStore): void {
+export function saveOutcomes(data: OutcomeStore): void {
   writeJSONAtomic(OUTCOME_PATH, data)
 }
 
-function recordOutcome(skill: string, sessionId: string, result: "ok" | "fail", signal?: string): void {
+export function recordOutcome(skill: string, sessionId: string, result: "ok" | "fail", signal?: string): void {
   try {
     const data = loadOutcomes()
     if (!data.skills[skill]) {
@@ -321,7 +321,7 @@ function recordOutcome(skill: string, sessionId: string, result: "ok" | "fail", 
   } catch { /* best-effort */ }
 }
 
-function markOptimized(skill: string): void {
+export function markOptimized(skill: string): void {
   try {
     const data = loadOutcomes()
     data._meta.optimized_at[skill] = nowIso()
@@ -335,11 +335,11 @@ function markOptimized(skill: string): void {
   } catch { /* best-effort */ }
 }
 
-const EVOLUTION_NUDGE_COOLDOWN_HOURS = 24
-const EVOLUTION_MIN_USE = 2
-const EVOLUTION_MIN_FAIL = 1
+export const EVOLUTION_NUDGE_COOLDOWN_HOURS = 24
+export const EVOLUTION_MIN_USE = 2
+export const EVOLUTION_MIN_FAIL = 1
 
-function pickEvolutionCandidate(): string | null {
+export function pickEvolutionCandidate(): string | null {
   try {
     const data = loadOutcomes()
     const usage = loadUsage()
@@ -380,9 +380,9 @@ function pickEvolutionCandidate(): string | null {
 // Nudge state — per-session "did we nudge? did we record outcome?"
 // ────────────────────────────────────────────────────────────────────────────
 
-type NudgeState = { sessions: Record<string, SessionState> }
+export type NudgeState = { sessions: Record<string, SessionState> }
 
-function newSessionState(): SessionState {
+export function newSessionState(): SessionState {
   return {
     tool_calls: 0,
     file_edits: 0,
@@ -398,17 +398,17 @@ function newSessionState(): SessionState {
   }
 }
 
-function loadNudge(): NudgeState {
+export function loadNudge(): NudgeState {
   const data = readJSON<NudgeState>(NUDGE_PATH, { sessions: {} })
   if (!data.sessions) data.sessions = {}
   return data
 }
 
-function saveNudge(data: NudgeState): void {
+export function saveNudge(data: NudgeState): void {
   writeJSONAtomic(NUDGE_PATH, data)
 }
 
-function getSessionState(sessionId: string): SessionState {
+export function getSessionState(sessionId: string): SessionState {
   const data = loadNudge()
   if (!data.sessions[sessionId]) {
     data.sessions[sessionId] = newSessionState()
@@ -417,7 +417,7 @@ function getSessionState(sessionId: string): SessionState {
   return data.sessions[sessionId]
 }
 
-function updateSessionState(sessionId: string, patch: Partial<SessionState>): void {
+export function updateSessionState(sessionId: string, patch: Partial<SessionState>): void {
   try {
     const data = loadNudge()
     if (!data.sessions[sessionId]) data.sessions[sessionId] = newSessionState()
@@ -436,7 +436,7 @@ function updateSessionState(sessionId: string, patch: Partial<SessionState>): vo
 // Backup / validate SKILL.md edits
 // ────────────────────────────────────────────────────────────────────────────
 
-function backupSkill(filePath: string): string | null {
+export function backupSkill(filePath: string): string | null {
   try {
     if (!fs.existsSync(filePath)) return null
     const name = skillNameFromPath(filePath) || "unknown"
@@ -455,12 +455,12 @@ function backupSkill(filePath: string): string | null {
   } catch { /* best-effort */ return null }
 }
 
-function readText(file: string): string | null {
+export function readText(file: string): string | null {
   try { return fs.readFileSync(file, "utf-8") } catch { return null }
 }
 
 /** Learned-skills inventory for the similarity gate (one pass over skills/). */
-function inventory(): SkillFacts[] {
+export function inventory(): SkillFacts[] {
   const usage = loadUsage()
   const out: SkillFacts[] = []
   try {
@@ -479,7 +479,7 @@ function inventory(): SkillFacts[] {
  * Checks for content about to be written to `file` (before-hook for write /
  * apply_patch Add / edit-create). Throws SisBlockError; nothing is written yet.
  */
-function precheckContent(file: string, content: string): void {
+export function precheckContent(file: string, content: string): void {
   const existed = fs.existsSync(file)
   const name = skillNameFromPath(file) ?? "unknown"
   const prev = existed ? readText(file) : null
@@ -513,13 +513,13 @@ function precheckContent(file: string, content: string): void {
 // Outcome detection — does the message stream signal failure?
 // ────────────────────────────────────────────────────────────────────────────
 
-const CORRECTION_PATTERNS = [
+export const CORRECTION_PATTERNS = [
   /\b(아니야|아닙니다|틀렸|틀린|잘못|다시\s*해|다시\s*해줘|그거\s*아니|그건\s*아니|아니라|고쳐|수정해)\b/,
   /\b(no|wrong|incorrect|not\s+that|that'?s?\s+wrong|try\s+again|do\s+it\s+again|fix\s+this|that'?s?\s+not\s+right)\b/i,
   /\b(still\s+broken|still\s+failing|still\s+doesn'?t\s+work|여전히\s+안|아직\s+안)\b/i,
 ]
 
-function looksLikeCorrection(text: string): boolean {
+export function looksLikeCorrection(text: string): boolean {
   if (!text || text.length > 5000) return false
   return CORRECTION_PATTERNS.some(re => re.test(text))
 }
@@ -528,17 +528,17 @@ function looksLikeCorrection(text: string): boolean {
 // Curator state
 // ────────────────────────────────────────────────────────────────────────────
 
-type CuratorState = { last_run: string | null; run_count: number; last_summary?: any }
+export type CuratorState = { last_run: string | null; run_count: number; last_summary?: any }
 
-function loadCurator(): CuratorState {
+export function loadCurator(): CuratorState {
   return readJSON<CuratorState>(CURATOR_STATE, { last_run: null, run_count: 0 })
 }
 
-function saveCurator(s: CuratorState): void {
+export function saveCurator(s: CuratorState): void {
   writeJSONAtomic(CURATOR_STATE, s)
 }
 
-const DISTILL_PROCEDURE = [
+export const DISTILL_PROCEDURE = [
   "WRITING NOTHING IS THE DEFAULT. Most sessions teach nothing a future session needs, and a library that grows on every turn stops being findable.",
   "A wrong, noisy or redundant skill is worse than no skill. Capture only durable, reusable, class-level knowledge, and only when a bar below is cleared.",
   "",
@@ -582,7 +582,7 @@ const DISTILL_PROCEDURE = [
   "Report in ONE line: patched vs created (and which bar), the skill name, the one-line technique.",
 ].join("\n")
 
-const GEPA_PROCEDURE = [
+export const GEPA_PROCEDURE = [
   "GEPA-STYLE EVOLUTION — Hermes self-evolution port",
   "",
   "1. COLLECT EVIDENCE — read the SKILL.md fully. Use session_search to find sessions where this skill was used.",
@@ -1263,7 +1263,7 @@ export const SelfImprovingSkills: Plugin = async ({ client, directory }) => {
   }
 }
 
-function resolveSessionId(inp: any): string {
+export function resolveSessionId(inp: any): string {
   // opencode 1.17+ sometimes passes undefined/truncated sessionID in tool
   // hook payloads; resolve from multiple sources. Returns "_unknown_session"
   // (a stable string key) when nothing is available — never undefined, so
@@ -1282,7 +1282,7 @@ function resolveSessionId(inp: any): string {
   return "_unknown_session"
 }
 
-function resolveEventSessionId(event: any): string | null {
+export function resolveEventSessionId(event: any): string | null {
   const candidates = [
     event?.properties?.sessionID,
     event?.properties?.sessionId,
@@ -1299,7 +1299,7 @@ function resolveEventSessionId(event: any): string | null {
   return null
 }
 
-function countLearnedSkills(): number {
+export function countLearnedSkills(): number {
   let n = 0
   try {
     for (const entry of fs.readdirSync(SKILLS_DIR)) {
