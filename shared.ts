@@ -487,22 +487,22 @@ export function precheckContent(file: string, content: string): void {
 // Hangul is not a word character to `\b`, so Korean patterns use none. Short
 // or ambiguous phrases must open a sentence or clause (`S`); conditionals and
 // "whether …" forms are not corrections.
-const S = String.raw`(?:^|[.!?,\n])\s*`
+const S = String.raw`(?:^|[.!?\n])\s*`
 const END = String.raw`(?=\s*(?:[.!,\n]|$))`
-const NOT_ASKING = "(?!는지|는가|다면|으면|을지)"
+const NOT_ASKING = "(?!는지|는가|다면|으면|을)"
 const atStart = (source: string): RegExp => new RegExp(`${S}(?:${source})`, "i")
 
 export const CORRECTION_PATTERNS: RegExp[] = [
   // Korean
-  new RegExp(`틀렸${NOT_ASKING}|틀린\\s*(?:것|거)\\s*같`),
+  new RegExp(`틀렸${NOT_ASKING}|(?:틀린|잘못된)\\s*(?:것|거)\\s*같(?!은지|으면)`),
   new RegExp(`잘못\\s*(?:됐|되었|했|나왔|만들었|계산했|이해했)${NOT_ASKING}`),
   atStart(`아니(?:야|에요|예요)(?![가-힣])|아니${END}|아닙니다|아니\\s+(?=그)`),
-  atStart("(?:그게|그건|그거)\\s*(?:아니|아닌|아닙)"),
-  /다시\s*(?:해|만들어|작성해|짜|써|계산해)\s*(?:줘|주세요|줄래|달라|봐|$|(?=[.!,\n]))/,
+  atStart("(?:그게|그건|그거|이게|이건|이거)\\s*(?:아니|아닌|아닙|틀린)"),
+  /(?<!면[\s,]*)다시\s*(?:하세요|하십시오|(?:해|만들어|작성해|짜|써|계산해)\s*(?:줘|주세요|주십시오|줄래|달라|봐|$|(?=[.!,\n])))/,
   /(?:여전히|아직도?)\s*안\s*(?:돼|되|됨|됩|나와|나옴|맞)/,
   // English
   atStart(`(?:no|wrong|incorrect|not\\s+that)${END}(?!\\s*,\\s*thank)`),
-  atStart("(?:that|this|it)(?:['’]s|\\s+is|\\s+was)\\s+(?:(?:still|also|completely|totally)\\s+)?(?:wrong|incorrect)\\b"),
+  atStart("(?:that|this|it)(?:['’]s|\\s+is|\\s+was)\\s+(?:(?:still|also|completely|totally)\\s+)?(?:wrong|incorrect)\\b(?!\\s+(?:to|that|for|if|when)\\b)"),
   atStart("(?:that|this)(?:['’]s|\\s+is)\\s+not\\s+(?:right|correct|it\\b|what\\b)"),
   atStart("you(?:['’]ve)?\\s+got\\s+(?:it|that|this)\\s+wrong\\b"),
   atStart("(?:please\\s+)?(?:try|do\\s+it)\\s+again\\b"),
@@ -628,7 +628,9 @@ function shellFailure(p: any): string | null {
   const exit = p.state?.metadata?.exit
   if (!Number.isInteger(exit) || exit === 0) return null
   const command = String(p.state?.input?.command ?? "")
-  return isBenignExit(command, exit) ? null : `shell_exit_${exit}: ${command.slice(0, 160)}`
+  const content = p.state?.content
+  const output = Array.isArray(content) ? content.map((c: any) => c?.text ?? "").join("\n") : String(p.state?.output ?? "")
+  return isBenignExit(command, exit, output) ? null : `shell_exit_${exit}: ${command.slice(0, 160)}`
 }
 
 export function normalizeTranscript(messages: any[]): NormalizedTranscript {
@@ -962,7 +964,7 @@ export function createLoop(deps: LoopDeps) {
       try { msgs = await deps.readMessages(sessionId) } catch { return }
       if (!Array.isArray(msgs)) return
       const at = state.scored_upto ? msgs.findIndex((m) => messageId(m) === state.scored_upto) : -1
-      const fresh = at >= 0 ? msgs.slice(at + 1) : msgs.slice(-30)
+      const fresh = msgs.slice(at + 1)
       // Without the anchor the next turn cannot be located, so no review.
       if (at >= 0 && review.length > 0 && opensWithCorrection(fresh)) {
         for (const skill of review) recordOutcome(skill, sessionId, "fail", "user_correction")

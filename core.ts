@@ -497,8 +497,11 @@ export function buildNudgeText(t: NudgeTarget): string {
 const PROBE_COMMANDS: ReadonlySet<string> = new Set([
   "grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "diff", "cmp", "test", "[", "[[", "which", "type", "pgrep",
 ])
-/** Commands that practically never exit 1, so they cannot be the source of it. */
+/** Commands that do not exit 1 without a shell error message (see SHELL_ERROR). */
 const QUIET_COMMANDS: ReadonlySet<string> = new Set(["cd", "echo", "printf", "export", "true", "pwd"])
+
+/** An error from the shell itself (`cd` or a redirection failed), so no probe ran. */
+const SHELL_ERROR = /^(?:\S*\/)?(?:(?:ba|z|da|k)?sh|cd):/m
 
 type ShellList = { words: string[]; op: string }[]
 
@@ -606,10 +609,11 @@ function isProbe(words: string[]): boolean {
 
 /**
  * True only when `exit` is 1 and the command line shows that it can only have
- * come from a search or test command. Anything uncertain is false.
+ * come from a search or test command. Anything uncertain is false. `output`
+ * is what the call printed, to rule out errors of the shell itself.
  */
-export function isBenignExit(command: string, exit: number): boolean {
-  if (exit !== 1) return false
+export function isBenignExit(command: string, exit: number, output = ""): boolean {
+  if (exit !== 1 || SHELL_ERROR.test(output)) return false
   const list = splitShell(command)
   if (!list) return false
 

@@ -25,6 +25,7 @@ test("looksLikeCorrection: corrections", () => {
     "that is wrong", "That's wrong", "No, use a table", "no", "No. That's not it", "wrong", "you got it wrong",
     "this is incorrect", "not that, use X instead", "that's not right", "that's not what I asked", "try again",
     "do it again", "still broken", "it still doesn't work", "still failing", "아니야 표로 줘",
+    "다시 해 주십시오", "다시 하세요", "잘못된 것 같아", "이거 아니야", "이건 틀린 답이야",
   ]) assert.equal(shared.looksLikeCorrection(text), true, text)
 })
 
@@ -34,7 +35,10 @@ test("looksLikeCorrection: ordinary messages", () => {
     "A가 아니라 B인 경우도 처리하는 함수를 새로 만들어줘", "이 파일도 수정해줘", "README의 오타를 고쳐줘",
     "There is no file", "no problem, thanks", "No worries", "No issues, thanks", "add a no-cache header",
     "what is wrong with this server?", "fix this typo in README", "check whether the answer is wrong",
-    "handle incorrect input", "고쳐줘", "수정해줘", "fix this", "```\nwrong\n```",
+    "handle incorrect input", "고쳐줘", "수정해줘", "fix this",
+    "The options are yes, no, and maybe", "If the request fails, try again up to 3 times",
+    "It is wrong to log passwords, so mask them", "비밀번호가 틀렸을 때 오류를 보여줘",
+    "로그인이 잘못되었을 때 안내문 추가해줘", "실패하면 다시 해줘", "잘못된 것 같은지 봐줘", "```\nwrong\n```",
   ]) assert.equal(shared.looksLikeCorrection(text), false, text)
 })
 
@@ -54,6 +58,15 @@ test("isBenignExit: failures", () => {
     ['x="$(npm test)" && grep a b', 1], ["(npm test) && grep a b", 1], ["grep a <<EOF\nx\nEOF", 1],
     ["set -o pipefail; npm test | grep x", 1], ["npm test & grep x f", 1],
   ] as const) assert.equal(isBenignExit(command, exit), false, command)
+})
+
+test("isBenignExit: an error of the shell itself is a failure", () => {
+  for (const [command, output] of [
+    ["cd none && grep x f", "bash: line 1: cd: none: No such file or directory"],
+    ["grep x < missing.txt", "/bin/bash: line 1: missing.txt: No such file or directory"],
+    ["grep x f > /no/dir/out", "zsh:1: no such file or directory: /no/dir/out"],
+  ]) assert.equal(isBenignExit(command, 1, output), false, command)
+  assert.equal(isBenignExit("cd src && diff a b", 1, "1c1\n< a\n---\n> b"), true)
 })
 
 async function host(step = false) {
@@ -88,7 +101,9 @@ const user = (text: string) => ({ id: `m${++id}`, type: "user", text })
 const assistant = (...content: any[]) => ({ id: `m${++id}`, type: "assistant", content })
 const say = (text: string) => ({ type: "text", text })
 const call = (name: string) => ({ type: "tool", name: "skill", state: { status: "completed", input: { id: name } } })
-const sh = (command: string, exit: number) => ({ type: "tool", name: "shell", state: { status: "completed", input: { command }, metadata: { exit } } })
+const sh = (command: string, exit: number, text = "") => ({
+  type: "tool", name: "shell", state: { status: "completed", input: { command }, content: [say(text)], metadata: { exit } },
+})
 const boom = { type: "tool", name: "read", state: { status: "error", error: { message: "boom" } } }
 const outcome = (sid: string, name = "alpha") => shared.loadOutcomes().skills[name]?.sessions[sid]
 
@@ -109,7 +124,9 @@ test("context delivers the nudge and keeps it in place until idle", async () => 
   const first = await run(2)
   assert.equal(first.length, 3)
   assert.match(first[2].content[0].text, /SELF-IMPROVEMENT NUDGE/)
-  const second = await run(4)
+  const later = [msg("m0"), msg("m1"), { role: "assistant", content: [] }, { role: "tool", content: [] }] as any[]
+  await h.hooks.context({ sessionID: sid, system: [], messages: later })
+  const second = later
   assert.equal(second.length, 5)
   assert.deepEqual(second[2], first[2])
   assert.equal((await run(1)).length, 1, "dropped after compaction")
@@ -117,6 +134,18 @@ test("context delivers the nudge and keeps it in place until idle", async () => 
   assert.equal((await run(2)).length, 3)
   await h.idle(sid)
   assert.equal((await run(3)).length, 3)
+})
+
+test("a carried nudge ends at new user input and never splits a tool call from its result", async () => {
+  const h = await host()
+  for (const next of [msg("new input"), { role: "tool", content: [] }]) {
+    const sid = `s-carried-${next.role}`
+    fill(sid)
+    await h.hooks.context({ sessionID: sid, system: [], messages: [msg("a")] })
+    const messages: any[] = [msg("a"), next]
+    await h.hooks.context({ sessionID: sid, system: [], messages })
+    assert.equal(messages.length, 2)
+  }
 })
 
 test("context does not consume the nudge without messages or a session id", async () => {
@@ -206,7 +235,13 @@ test("shell exit codes", async () => {
   assert.equal(await score("s-wc", [assistant(call("alpha"), sh("wc -l none", 1))]), "fail")
   assert.equal(shared.loadOutcomes().skills.alpha.fail_signals[0], "shell_exit_1: wc -l none")
   assert.equal(await score("s-grep", [assistant(call("alpha"), sh("grep x f", 1))]), "ok")
+  assert.equal(await score("s-cd", [assistant(call("alpha"), sh("cd none && grep x f", 1, "bash: line 1: cd: none: No such file"))]), "fail")
   assert.equal(await score("s-empty", []), "ok")
+})
+
+test("a failure early in a long first turn is found", async () => {
+  const rest = Array.from({ length: 40 }, () => assistant(say("working")))
+  assert.equal(await score("s-long-first", [user("go"), assistant(call("alpha"), sh("npm test", 1)), ...rest]), "fail")
 })
 
 test("a correction at the start of a long turn is found", async () => {

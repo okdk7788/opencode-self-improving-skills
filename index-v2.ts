@@ -55,7 +55,13 @@ export function createV2Plugin() {
           if (nudge) carried.set(sid, { index: messages.length, text: nudge.text })
           const kept = carried.get(sid)
           if (!kept) return
-          if (messages.length < kept.index) { carried.delete(sid); return } // compacted
+          // Compacted, or new user input after an interrupted turn (no idle
+          // there): the nudge is over. Never split a call from its result.
+          const later = messages.slice(kept.index)
+          if (messages.length < kept.index || later[0]?.role === "tool" || later.some((m: any) => m?.role === "user")) {
+            carried.delete(sid)
+            return
+          }
           messages.splice(kept.index, 0, { role: "user", content: [{ type: "text", text: kept.text }] })
         } catch { /* best-effort */ }
       }))
