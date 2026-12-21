@@ -7,7 +7,8 @@
   "exports": {
     ".": "./index.ts",
     "./default": "./index.ts",
-    "./v2": "./index-v2.ts"
+    "./v2": "./index-v2.ts",
+    "./server": "./index-v2.ts"
   },
   "keywords": [
     "opencode-plugin",

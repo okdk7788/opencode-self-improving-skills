@@ -181,7 +181,7 @@ MIT — same as both upstream repos.
 
 OpenCode V2 replaced the V1 plugin hooks (`experimental.chat.*.transform`,
 `tool.execute.*`, `event`) with `setup(ctx)` and domain hooks. The V2 adapter
-lives in `index-v2.ts` and exposes the same loop through:
+lives in `index-v2.ts` (exported as `./v2` and `./server`) and exposes the same loop through:
 
 - `session.hook("context")` for the advisory system part and `session.hook("experimental.step")` for nudge messages
 - `tool.hook("execute.before" / "execute.after")` for backup, validation and telemetry (write/edit/apply_patch/patch tool names and both `filePath`/`path` argument styles are accepted)
@@ -199,4 +199,13 @@ plugin entry at the `./v2` export (or directly at `index-v2.ts`):
 }
 ```
 
+OpenCode V2 also resolves the `./server` export when loading by package name.
+
 The V1 entrypoint keeps its original hook behaviour and export shape.
+
+## Development layout
+
+- `shared.ts`: SDK-independent loop, state, validation, telemetry and tool bodies
+- `index.ts`: V1 adapter (`experimental.chat.*`, `tool.execute.*`, `event`)
+- `index-v2.ts`: V2 adapter (`setup(ctx)`, session/tool hooks, `tool.transform`)
+- `npm run typecheck` checks V1; `npm run typecheck:v2` checks the V2 adapter

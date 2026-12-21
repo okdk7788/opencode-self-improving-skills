@@ -1,4 +1,4 @@
-import test from "node:test"
+import test, { after } from "node:test"
 import assert from "node:assert/strict"
 import * as fs from "fs"
 import * as os from "os"
@@ -6,6 +6,7 @@ import * as path from "path"
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "sis-v2-test-"))
 process.env.HOME = tmpHome
+after(() => fs.rmSync(tmpHome, { recursive: true, force: true }))
 
 const { createV2Plugin } = await import("../index-v2.ts")
 
@@ -148,4 +149,26 @@ test("backup retention and stale restore match real timestamp names", async () =
   fs.writeFileSync(file, "broken")
   const outcome = core.rollbackSkill(file, null, undefined, shared.CANDIDATES_DIR, shared.BACKUP_DIR)
   assert.equal(outcome, "restored-stale")
+})
+
+test("normalizeTranscript ignores completed tools and catches user correction", async () => {
+  const { normalizeTranscript } = await import("../shared.ts")
+  const completed = normalizeTranscript([{ content: [{ type: "tool", state: { status: "completed" } }] }])
+  assert.equal(completed.failureSignal, null)
+  const corrected = normalizeTranscript([{ content: [{ type: "text", text: "not that, use X instead" }] }])
+  assert.equal(corrected.failureSignal, "user_correction")
+})
+
+test("distill_skill and mark_skill_optimized return usable results", async () => {
+  const { ctx, getTransform } = makeCtx()
+  const plugin = createV2Plugin()
+  await plugin.setup(ctx)
+  const tools: Record<string, any> = {}
+  getTransform()!({ add: (t: any) => { tools[t.name] = t } })
+  const d = JSON.parse((await tools.distill_skill.execute({ context: "demo" }, { sessionID: "s1" })).content)
+  assert.ok(d.distilled_skill_directory.includes(".config/opencode/skills"))
+  assert.equal(d.user_hint, "demo")
+  const marked = JSON.parse((await tools.mark_skill_optimized.execute({ name: "demo" }, { sessionID: "s1" })).content)
+  assert.equal(marked.ok, true)
+  assert.equal(marked.skill, "demo")
 })
