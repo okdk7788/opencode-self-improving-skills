@@ -66,6 +66,11 @@ export function createV2Plugin() {
         } catch { /* best-effort */ }
       }))
 
+      // An interrupted turn has no idle, so new input also ends its hints.
+      await track(ctx.session.hook("prompt", (input) => {
+        try { loop.forgetHints(input.sessionID) } catch { /* best-effort */ }
+      }))
+
       // High-visibility nudge: synthetic message before the step.
       await track(ctx.session.hook("experimental.step", (step) => {
         try {

@@ -901,15 +901,13 @@ export function createLoop(deps: LoopDeps) {
         )
       }
       const kept = turn ? devlogHints.get(turn) : undefined
-      if (kept) {
-        lines.push(kept)
-      } else if (my && my.file_edits >= 3 && my.last_file_edit_ts && !my.devlog_nudged_at) {
+      if (my && my.file_edits >= 3 && my.last_file_edit_ts && (kept || !my.devlog_nudged_at)) {
         try {
           const devlogPath = path.join(process.cwd(), "DEVLOG.md")
           if (fs.existsSync(devlogPath)) {
             const devlogMtime = fs.statSync(devlogPath).mtimeMs
             if (devlogMtime < Date.parse(my.last_file_edit_ts)) {
-              const hint = (
+              const hint = kept ?? (
                 `[DEVLOG 알림] 이번 세션에서 파일 편집 ${my.file_edits}회 수행했지만 DEVLOG.md가 업데이트되지 않았습니다. ` +
                 "AGENTS.md 규칙에 따라 작업 세션 마무리 시 DEVLOG.md에 항목을 추가하세요 " +
                 "(날짜 / 무엇을 / 왜 이 방식 / 한계·개선 후보)."
@@ -1039,7 +1037,6 @@ export function createLoop(deps: LoopDeps) {
       JSON.stringify({ recorded: false, reason, ...extra })
     try {
       const pendingNow = (): string[] => loadNudge().sessions[sid]?.pending_review ?? []
-      const state = loadNudge().sessions[sid]
       const pending = pendingNow()
       if (pending.length === 0) return refuse("No skill from the previous turn is awaiting review.")
       const skill = typeof args?.skill === "string" ? args.skill.trim() : ""
@@ -1050,6 +1047,7 @@ export function createLoop(deps: LoopDeps) {
       let msgs: any
       try { msgs = await deps.readMessages(sid) } catch { msgs = null }
       if (!Array.isArray(msgs)) return refuse("Could not read the session messages; nothing was recorded.")
+      const state = loadNudge().sessions[sid]
       const at = state?.scored_upto ? msgs.findIndex((m) => messageId(m) === state.scored_upto) : -1
       // Without the anchor only the latest user message is known to be new.
       const current = at >= 0 ? msgs.slice(at + 1).filter(isUserInput) : msgs.filter(isUserInput).slice(-1)
@@ -1086,17 +1084,24 @@ export function createLoop(deps: LoopDeps) {
       if (loadNudge().sessions[sessionId]?.last_activity_quiet) {
         updateSessionState(sessionId, { last_activity_quiet: false })
       }
-      const state = getSessionState(sessionId)
-      const used = state.outcome_recorded ? [] : (state.skills_used ?? [])
-      const review = state.pending_review ?? []
-      // Skills still failing only on shell commands, which a later pass can clear.
-      const open = new Map(Object.entries(state.open_shell_failures ?? {})
-        .map(([skill, failures]) => [skill, new Map(Object.entries(failures))]))
-      if (used.length === 0 && review.length === 0 && open.size === 0) return
+      const work = () => {
+        const state = getSessionState(sessionId)
+        const used = state.outcome_recorded ? [] : (state.skills_used ?? [])
+        const review = state.pending_review ?? []
+        // Skills still failing only on shell commands, which a later pass can clear.
+        const open = new Map(Object.entries(state.open_shell_failures ?? {})
+          .map(([skill, failures]) => [skill, new Map(Object.entries(failures))]))
+        return { state, used, review, open, none: used.length === 0 && review.length === 0 && open.size === 0 }
+      }
+      if (work().none) return
       let msgs: any[]
       // Unreadable messages: leave the state as is and score at a later idle.
       try { msgs = await deps.readMessages(sessionId) } catch { return }
       if (!Array.isArray(msgs)) return
+      // Read the state only now: a report or another idle may have changed it
+      // meanwhile. Nothing below awaits.
+      const { state, used, review, open, none } = work()
+      if (none) return
       const at = state.scored_upto ? msgs.findIndex((m) => messageId(m) === state.scored_upto) : -1
       const fresh = msgs.slice(at + 1)
       // Without the anchor the next turn cannot be located, so no review.
@@ -1296,7 +1301,7 @@ export function createLoop(deps: LoopDeps) {
   }
 
   return {
-    advisory, takeNudge, before, after, idle, endSession, reportCorrection,
+    advisory, takeNudge, before, after, idle, endSession, forgetHints, reportCorrection,
     distillSkill, curatorStatus, optimizeSkill, evolutionStatus, markSkillOptimized,
   }
 }

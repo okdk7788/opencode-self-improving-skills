@@ -503,3 +503,68 @@ test("one-off hints stay in the advisory until the turn goes idle", async () => 
     process.chdir(cwd)
   }
 })
+
+test("a report that lands while idle is reading messages is kept, once", async () => {
+  const sid = "race-report"
+  const h = await reviewed(sid, "틀렸어요 값이 빠졌네요", sh("make", 2))
+  h.state.messages.push(assistant(sh("make", 0)))
+  let release = () => {}
+  const gate = new Promise<void>((r) => { release = r })
+  const slow = shared.createLoop({ baseDir: tmpHome, readMessages: async () => { await gate; return h.state.messages } })
+  const idles = [slow.idle(sid), slow.idle(sid)]
+  assert.equal((await report(h.state.messages, sid, { quote: "값이 빠졌네요" })).recorded, true)
+  release()
+  await Promise.all(idles)
+  assert.equal(outcome(sid), "fail")
+  assert.equal(shared.loadOutcomes().skills.alpha.fail_signals.filter((s) => s.includes("값이 빠졌네요")).length, 1)
+})
+
+test("overlapping idles record a shell failure once", async () => {
+  const sid = "race-idle"
+  const h = await host()
+  h.state.messages = [user("go"), assistant(call("alpha"), run("make twice", 2))]
+  await h.use(sid, "alpha")
+  await Promise.all([h.idle(sid), h.idle(sid)])
+  assert.equal(count("shell_exit_2: make twice"), 1)
+})
+
+test("new input ends the hints of an interrupted turn", async () => {
+  const h = await host()
+  const sid = "hint-interrupted"
+  const data = shared.loadOutcomes()
+  data._meta.evolution_nudge_at = {}
+  data.skills.beta = { ok: 0, fail: 1, last_outcome_at: null, fail_signals: [], sessions: {} }
+  shared.saveOutcomes(data)
+  const advisory = async () => {
+    const req = { sessionID: sid, system: [] as any[] }
+    await h.hooks.context(req)
+    return String(req.system[0].text)
+  }
+  shared.updateSessionState("other", {})
+  const first = await advisory()
+  assert.match(first, /진화 후보/)
+  assert.match(await advisory(), /진화 후보/)
+  for (const name of Object.keys(data.skills)) data._meta.evolution_nudge_at[name] = new Date().toISOString()
+  shared.saveOutcomes(data)
+  await h.hooks.prompt({ sessionID: sid })
+  assert.doesNotMatch(await advisory(), /진화 후보/)
+})
+
+test("the DEVLOG hint goes away once DEVLOG.md is updated", async () => {
+  const loop = shared.createLoop({ baseDir: tmpHome, readMessages: async () => [] })
+  const sid = "d-devlog"
+  const file = path.join(tmpHome, "DEVLOG.md")
+  fs.writeFileSync(file, "log")
+  fs.utimesSync(file, new Date(0), new Date(0))
+  shared.updateSessionState(sid, { file_edits: 3, last_file_edit_ts: new Date().toISOString() })
+  const cwd = process.cwd()
+  process.chdir(tmpHome)
+  try {
+    assert.match(loop.advisory(sid), /DEVLOG 알림/)
+    assert.match(loop.advisory(sid), /DEVLOG 알림/)
+    fs.utimesSync(file, new Date(), new Date(Date.now() + 5000))
+    assert.doesNotMatch(loop.advisory(sid), /DEVLOG 알림/)
+  } finally {
+    process.chdir(cwd)
+  }
+})

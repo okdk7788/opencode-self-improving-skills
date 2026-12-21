@@ -158,7 +158,7 @@ test("v2 custom tools return library state and dispose releases registrations", 
   const opt = JSON.parse((await tools.optimize_skill.execute({ name: "../etc" }, { sessionID: "s1" })).content)
   assert.equal(opt.error, "invalid_skill_name")
   await dispose()
-  assert.equal(disposed, 3)
+  assert.equal(disposed, 4)
 })
 
 test("backup retention and stale restore match real timestamp names", async () => {
