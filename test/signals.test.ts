@@ -185,7 +185,7 @@ for (const reuse of [false, true]) {
     if (reuse) await again.use(sid, "alpha")
     await again.idle(sid)
     assert.equal(outcome(sid), "fail")
-    assert.equal(shared.loadOutcomes().skills.alpha.fail_signals[0], "user_correction")
+    assert.equal(shared.loadOutcomes().skills.alpha.fail_signals[0], "user_correction: 틀렸어")
   })
 }
 
@@ -302,4 +302,204 @@ test("V1 shapes: next-turn correction and shell exit", async () => {
   await loop.after("skill", { name: "alpha" }, "c3", "s-v1-shell")
   await loop.idle("s-v1-shell")
   assert.equal(outcome("s-v1-shell"), "fail")
+})
+
+const run = (command: string, exit: number, workdir?: string) => ({
+  type: "tool", name: "shell", state: { status: "completed", input: { command, workdir }, metadata: { exit } },
+})
+
+test("only the last result of a command counts within a turn", async () => {
+  const turn = (sid: string, ...parts: any[]) => score(sid, [user("go"), assistant(call("alpha"), ...parts)])
+  assert.equal(await turn("r-pass", run("npm test", 1), run(" npm test ", 0)), "ok")
+  assert.equal(await turn("r-fail", run("npm test", 0), run("npm test", 1)), "fail")
+  assert.equal(await turn("r-again", run("npm test", 1), run("npm test", 0), run("npm test", 1)), "fail")
+  assert.equal(await turn("r-other", run("npm test", 1), run("npm run lint", 0)), "fail")
+  assert.equal(await turn("r-dir", run("npm test", 1, "a"), run("npm test", 0, "b")), "fail")
+  assert.equal(await turn("r-benign", run("grep x f", 2), run("grep x f", 1)), "fail")
+  assert.equal(await turn("r-two", run("a", 1), run("b", 1), run("a", 0)), "fail")
+  assert.equal(await turn("r-both", run("a", 1), run("b", 1), run("a", 0), run("b", 0)), "ok")
+  assert.equal(await turn("r-tool", boom, run("npm test", 1), run("npm test", 0)), "fail")
+})
+
+/** Scores a first turn, then returns a function that appends and scores another. */
+async function session(sid: string, ...parts: any[]) {
+  const messages: any[] = []
+  const next = async (text: string, ...more: any[]) => {
+    const h = await host() // a new instance: everything carried over is on disk
+    messages.push(user(text), assistant(...more))
+    h.state.messages = messages
+    if (messages.length === 2) await h.use(sid, "alpha")
+    await h.idle(sid)
+    return outcome(sid)
+  }
+  await next("go", call("alpha"), ...parts)
+  return next
+}
+const alpha = () => shared.loadOutcomes().skills.alpha
+const count = (signal: string) => alpha().fail_signals.filter((s) => s === signal).length
+
+test("a later turn that passes the command takes the failure back", async () => {
+  const before = { ok: alpha().ok, fail: alpha().fail }
+  const next = await session("t-recover", run("make all", 2))
+  assert.equal(outcome("t-recover"), "fail")
+  assert.equal(await next("continue", run("make all", 0)), "ok")
+  assert.deepEqual({ ok: alpha().ok, fail: alpha().fail }, { ok: before.ok + 1, fail: before.fail })
+  assert.equal(count("shell_exit_2: make all"), 0)
+  assert.equal(shared.getSessionState("t-recover").open_shell_failures, null)
+})
+
+test("every failed command has to pass, across turns", async () => {
+  const next = await session("t-two", run("c1", 1), run("c2", 1))
+  assert.equal(await next("continue", run("c1", 0)), "fail")
+  assert.equal(await next("continue", run("c1", 0)), "fail")
+  assert.equal(await next("continue", run("c2", 0)), "ok")
+})
+
+test("another session's identical signal is kept", async () => {
+  await session("t-keep", run("make keep", 1))
+  const next = await session("t-gone", run("make keep", 1))
+  assert.equal(await next("continue", run("make keep", 0)), "ok")
+  assert.equal(count("shell_exit_1: make keep"), 1)
+  assert.equal(outcome("t-keep"), "fail")
+})
+
+test("a corrected or tool-error failure is not taken back", async () => {
+  const corrected = await session("t-corrected", run("npm test", 1))
+  assert.equal(await corrected("틀렸어"), "fail")
+  assert.equal(await corrected("continue", run("npm test", 0)), "fail")
+  const errored = await session("t-errored", boom, run("npm test", 1))
+  assert.equal(await errored("continue", run("npm test", 0)), "fail")
+})
+
+test("V1 shapes: a shell failure is taken back in a later turn", async () => {
+  const messages: any[] = []
+  const loop = shared.createLoop({ baseDir: tmpHome, readMessages: async () => messages })
+  const bash = (exit: number) => ({ type: "tool", tool: "bash", state: { status: "completed", input: { command: "npm test" }, metadata: { exit } } })
+  const v1 = (role: string, ...parts: any[]) => ({ info: { id: `w${++id}`, role }, parts })
+  const sid = "s-v1-recover"
+  messages.push(v1("user", say("go")), v1("assistant", { type: "tool", tool: "skill", state: { status: "completed", input: { name: "alpha" } } }, bash(1)))
+  await loop.after("skill", { name: "alpha" }, "c1", sid)
+  await loop.idle(sid)
+  assert.equal(outcome(sid), "fail")
+  messages.push(v1("user", say("continue")), v1("assistant", bash(0)))
+  await loop.idle(sid)
+  assert.equal(outcome(sid), "ok")
+})
+
+const report = async (messages: any[], sid: string, args: any, fail = false) => {
+  const loop = shared.createLoop({
+    baseDir: tmpHome,
+    readMessages: async () => { if (fail) throw new Error("unavailable"); return messages },
+  })
+  return JSON.parse(await loop.reportCorrection(args, sid))
+}
+const ADVISORY = /\[정정 확인\] 직전 턴에 'alpha'/
+
+/** A scored first turn with `alpha`, then a second user message. */
+async function reviewed(sid: string, text: string, ...first: any[]) {
+  const h = await host()
+  h.state.messages = [user("make a table"), assistant(call("alpha"), say("assistant words"), ...first)]
+  await h.use(sid, "alpha")
+  await h.idle(sid)
+  h.state.messages.push(user(text))
+  const advisory = async () => {
+    const req = { sessionID: sid, system: [] as any[] }
+    await h.hooks.context(req)
+    return String(req.system[0].text)
+  }
+  return { ...h, advisory }
+}
+
+test("a reported correction with the user's words fails the skill once", async () => {
+  const sid = "c-ok"
+  const h = await reviewed(sid, "합계  행이 빠졌잖아.\n넣어 줘")
+  assert.match(await h.advisory(), ADVISORY)
+  const result = await report(h.state.messages, sid, { quote: "“합계 행이 빠졌잖아. 넣어 줘”" })
+  assert.deepEqual(result, { recorded: true, skills: ["alpha"] })
+  const signal = "user_correction: 합계 행이 빠졌잖아. 넣어 줘"
+  assert.equal(outcome(sid), "fail")
+  assert.equal(count(signal), 1)
+  assert.deepEqual(shared.getSessionState(sid).pending_review, [])
+  assert.doesNotMatch(await h.advisory(), ADVISORY)
+  h.state.messages.push(assistant(say("fixed")))
+  await h.idle(sid)
+  assert.equal(count(signal), 1)
+})
+
+test("a correction is refused unless the quote is in the current user message", async () => {
+  const sid = "c-refused"
+  const h = await reviewed(sid, "합계가 빠졌어")
+  h.state.messages.push(assistant(say("only the assistant said this")), { id: "syn", type: "synthetic", text: "synthetic words" })
+  for (const quote of ["made up words", "only the assistant said this", "synthetic words", "make a table", "합", ""]) {
+    assert.equal((await report(h.state.messages, sid, { quote })).recorded, false, quote)
+  }
+  const unknown = await report(h.state.messages, sid, { quote: "합계가", skill: "beta" })
+  assert.deepEqual(unknown.candidates, ["alpha"])
+  assert.equal((await report(h.state.messages, sid, { quote: "합계가" }, true)).recorded, false)
+  assert.equal((await report(h.state.messages, "c-nobody", { quote: "합계가" })).recorded, false)
+  assert.equal(outcome(sid), "ok")
+  assert.deepEqual(shared.getSessionState(sid).pending_review, ["alpha"])
+})
+
+test("the correction check is gone two turns later", async () => {
+  const sid = "c-later"
+  const h = await reviewed(sid, "thanks")
+  h.state.messages.push(assistant(say("welcome")))
+  await h.idle(sid)
+  assert.doesNotMatch(await h.advisory(), ADVISORY)
+  assert.equal((await report(h.state.messages, sid, { quote: "thanks" })).recorded, false)
+})
+
+test("a reported failure is not taken back by a passing command", async () => {
+  const sid = "c-shell"
+  const h = await reviewed(sid, "표 형식이 달라", sh("npm test", 1))
+  assert.equal((await report(h.state.messages, sid, { quote: "형식이 달라" })).recorded, true)
+  h.state.messages.push(assistant(sh("npm test", 0)))
+  await h.idle(sid)
+  assert.equal(outcome(sid), "fail")
+})
+
+test("V1 shapes: a reported correction skips synthetic parts", async () => {
+  const sid = "c-v1"
+  shared.updateSessionState(sid, { pending_review: ["alpha"], scored_upto: "gone" })
+  const messages = [{ info: { id: "w1x", role: "user" }, parts: [say("열 순서가 반대야"), { type: "text", text: "hidden", synthetic: true }] }]
+  assert.equal((await report(messages, sid, { quote: "hidden" })).recorded, false)
+  assert.equal((await report(messages, sid, { quote: "순서가 반대야" })).recorded, true)
+  assert.equal(outcome(sid), "fail")
+})
+
+test("the report call does not count towards the nudge", async () => {
+  const sid = "c-count"
+  const loop = shared.createLoop({ baseDir: tmpHome, readMessages: async () => [] })
+  await loop.after("read", {}, "a", sid)
+  await loop.after("report_skill_correction", { quote: "x" }, "b", sid)
+  assert.equal(shared.getSessionState(sid).tool_calls, 1)
+})
+
+test("one-off hints stay in the advisory until the turn goes idle", async () => {
+  const loop = shared.createLoop({ baseDir: tmpHome, readMessages: async () => [] })
+  shared.bumpUsage("beta", "use")
+  shared.bumpUsage("beta", "use")
+  shared.recordOutcome("beta", "earlier", "fail", "x")
+  // Only `beta` is a candidate here.
+  const data = shared.loadOutcomes()
+  data.skills = { beta: data.skills.beta }
+  shared.saveOutcomes(data)
+  const sid = "d-hints"
+  fs.writeFileSync(path.join(tmpHome, "DEVLOG.md"), "log")
+  shared.updateSessionState(sid, { file_edits: 3, last_file_edit_ts: new Date(Date.now() + 60_000).toISOString() })
+  const cwd = process.cwd()
+  process.chdir(tmpHome)
+  try {
+    for (let i = 0; i < 2; i++) {
+      const text = loop.advisory(sid)
+      assert.match(text, /\[진화 후보\] 'beta'/)
+      assert.match(text, /\[DEVLOG 알림\]/)
+    }
+    assert.doesNotMatch(loop.advisory("d-other"), /진화 후보|DEVLOG 알림/)
+    await loop.idle(sid)
+    assert.doesNotMatch(loop.advisory(sid), /진화 후보|DEVLOG 알림/)
+  } finally {
+    process.chdir(cwd)
+  }
 })

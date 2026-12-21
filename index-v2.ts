@@ -121,6 +121,26 @@ export function createV2Plugin() {
       await track(ctx.tool.transform((editor) => {
         editor.add({
           options: direct,
+          name: "report_skill_correction",
+          description:
+            "Record that the user's current message corrects the result of a skill used in the previous turn. " +
+            "Call it once, only when the message says that result was wrong or not what was asked (a missing value, the wrong target, the wrong format). " +
+            "Do not call it for a new instruction, a follow-up request, a question, approval to act on findings, or a bug report about someone else's code.",
+          input: {
+            type: "object",
+            properties: {
+              quote: { type: "string", description: "The user's words, copied exactly from their current message." },
+              skill: { type: "string", description: "Optional: only this skill. Default: every skill awaiting review." },
+            },
+            required: ["quote"],
+          },
+          async execute(args, toolCtx) {
+            return { content: await loop.reportCorrection(args, toolCtx?.sessionID) }
+          },
+        })
+
+        editor.add({
+          options: direct,
           name: "distill_skill",
           description:
             "Trigger the self-improvement loop: distill reusable techniques from the current session into a learned skill. " +

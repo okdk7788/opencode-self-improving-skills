@@ -144,6 +144,20 @@ export const SelfImprovingSkills: Plugin = async ({ client, directory }) => {
 
     // ── Custom tools ───────────────────────────────────────────────────────
     tool: {
+      report_skill_correction: tool({
+        description:
+          "Record that the user's current message corrects the result of a skill used in the previous turn. " +
+          "Call it once, only when the message says that result was wrong or not what was asked (a missing value, the wrong target, the wrong format). " +
+          "Do not call it for a new instruction, a follow-up request, a question, approval to act on findings, or a bug report about someone else's code.",
+        args: {
+          quote: tool.schema.string().describe("The user's words, copied exactly from their current message."),
+          skill: tool.schema.string().optional().describe("Optional: only this skill. Default: every skill awaiting review."),
+        },
+        async execute(args, context) {
+          return { output: await loop.reportCorrection(args, context.sessionID) }
+        },
+      }),
+
       distill_skill: tool({
         description:
           "Trigger the self-improvement loop: distill reusable techniques from the current session into a learned skill. " +

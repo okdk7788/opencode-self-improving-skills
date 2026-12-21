@@ -5,9 +5,12 @@
 ### Added
 - OpenCode V2 adapter (`index-v2.ts`, exported as `./v2` and `./server`) over a shared, SDK-independent loop (`shared.ts`); `index.ts` stays the V1 entrypoint. Contributed by HouMinXi.
 - The `patch` tool and `path` arguments are treated as edits, and V2 `skill` calls (`id`) are recorded as skill use.
-- On V2 the five plugin tools are registered as direct tools (`codemode: false`), as on V1, instead of only inside Code Mode.
+- `report_skill_correction` tool: after a skill's turn, the model can report the user's correction with a quote that the plugin checks against the user's message.
+- On V2 the plugin tools are registered as direct tools (`codemode: false`), as on V1, instead of only inside Code Mode.
 
 ### Changed
+- Correction signals now carry the user's words (`user_correction: …`).
+- Evolution-candidate and DEVLOG hints stay in the advisory until the turn goes idle, not for one model call only.
 - Outcome scoring now catches tool errors reported in the tool state (`state.status === "error"`), which the V1 check never matched, and scans all parts of the last 30 messages instead of the last 30 parts. Expect more `fail` outcomes, and so more evolution candidates, on V1 too.
 - Errors the plugin raises itself (a refused or rolled-back SKILL.md) no longer count as a failure of the skill in use.
 - State files and backups are written with owner-only permissions.
@@ -18,6 +21,7 @@
 - A correction in the next user turn now counts against the skill used in the previous one; a failure is not overwritten by a later success, and using a skill again scores it again.
 - Only activity after a skill's use is scored, and outcome recording is deferred when messages cannot be read.
 - Shell commands with a non-zero exit code count as failures, except exit 1 from search and test commands.
+- A shell failure is dropped when the same command later passes in the session, including in a later turn.
 - V1 reads the last 200 messages (was 30), so the start of a long turn is not cut off.
 
 ## 0.2.0

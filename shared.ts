@@ -29,6 +29,7 @@ import {
   pickNudgeTarget,
   buildNudgeText,
   isBenignExit,
+  sha8,
   DESC_CAP_NEW as CORE_DESC_CAP_NEW,
   BODY_CAP_NEW as CORE_BODY_CAP_NEW,
   type UsageRecord,
@@ -291,6 +292,27 @@ export function recordOutcome(skill: string, sessionId: string, result: "ok" | "
   } catch { /* best-effort */ }
 }
 
+/**
+ * Takes back one recorded shell-failure signal after its command passed. With
+ * `recovered` (nothing else failed) the session's fail also turns into ok.
+ */
+export function retractShellFailure(skill: string, sessionId: string, signal: string, recovered: boolean): void {
+  try {
+    const data = loadOutcomes()
+    const rec = data.skills[skill]
+    if (!rec) return
+    const at = rec.fail_signals.indexOf(signal)
+    if (at >= 0) rec.fail_signals.splice(at, 1)
+    if (recovered && rec.sessions[sessionId] === "fail") {
+      rec.fail = Math.max(0, rec.fail - 1)
+      rec.ok++
+      rec.sessions[sessionId] = "ok"
+    }
+    rec.last_outcome_at = nowIso()
+    saveOutcomes(data)
+  } catch { /* best-effort */ }
+}
+
 export function markOptimized(skill: string): void {
   try {
     const data = loadOutcomes()
@@ -309,7 +331,7 @@ export const EVOLUTION_NUDGE_COOLDOWN_HOURS = 24
 export const EVOLUTION_MIN_USE = 2
 export const EVOLUTION_MIN_FAIL = 1
 
-export function pickEvolutionCandidate(): string | null {
+export function pickEvolutionCandidate(): { skill: string; text: string } | null {
   try {
     const data = loadOutcomes()
     const usage = loadUsage()
@@ -335,12 +357,13 @@ export function pickEvolutionCandidate(): string | null {
     if (!best) return null
     data._meta.evolution_nudge_at[best.name] = nowIso()
     saveOutcomes(data)
-    return (
+    const text = (
       `[진화 후보] '${best.name}' 스킬 — use=${best.use}, fail=${best.fail}/${best.use}. ` +
       "사용자가 자진해서 묻기 전에 능동적으로 `optimize_skill(name=\"" + best.name + "\")` 툴을 호출해 " +
       "GEPA식 개선 절차(실패 트레이스 수집 → 후보 변형 → 판정 → diff 제안)를 시작하세요. " +
       "단, 적용은 반드시 사용자 승인 후 (human-gated)."
     )
+    return { skill: best.name, text }
   } catch {
     return null
   }
@@ -612,7 +635,15 @@ export const GEPA_PROCEDURE = [
 // Message normalization (V1 {info,parts} vs V2 flat SessionMessage.Info)
 // ────────────────────────────────────────────────────────────────────────────
 
-export type NormalizedTranscript = { texts: string[]; failureSignal: string | null }
+export type NormalizedTranscript = {
+  texts: string[]
+  /** `otherSignal`, else the first shell failure still unresolved. */
+  failureSignal: string | null
+  /** Tool errors and user corrections. */
+  otherSignal: string | null
+  /** Last result per shell command: the failure signal, or null if it passed. */
+  shell: Map<string, string | null>
+}
 
 /** Accepts both V1 `{ parts: [...] }` messages and V2 flat messages with
  * `content` arrays and `state.status` tool states. */
@@ -621,27 +652,36 @@ export type NormalizedTranscript = { texts: string[]; failureSignal: string | nu
 export const PLUGIN_ERROR_MARK = "[self-improving-skills]"
 const isOwnError = (msg: unknown): boolean => String(msg ?? "").includes(PLUGIN_ERROR_MARK)
 
-/** A shell call that completed with a non-zero exit code that is not a plain "no". */
-function shellFailure(p: any): string | null {
+/**
+ * What a completed shell call says about its command: a failure signal, or
+ * null for a pass. A plain "no" from a search or test command says nothing.
+ */
+function shellResult(p: any): { key: string; signal: string | null } | null {
   const tool = p.name ?? p.tool
   if (tool !== "shell" && tool !== "bash") return null
   const exit = p.state?.metadata?.exit
-  if (!Number.isInteger(exit) || exit === 0) return null
+  if (!Number.isInteger(exit)) return null
   const command = String(p.state?.input?.command ?? "")
+  const key = sha8(JSON.stringify([command.trim(), String(p.state?.input?.workdir ?? "")]))
+  if (exit === 0) return { key, signal: null }
   const content = p.state?.content
   const output = Array.isArray(content) ? content.map((c: any) => c?.text ?? "").join("\n") : String(p.state?.output ?? "")
-  return isBenignExit(command, exit, output) ? null : `shell_exit_${exit}: ${command.slice(0, 160)}`
+  return isBenignExit(command, exit, output) ? null : { key, signal: `shell_exit_${exit}: ${command.slice(0, 160)}` }
 }
+
+/** Keeps the user's words, so optimize_skill has something to work from. */
+const correctionSignal = (text: string): string => `user_correction: ${text.trim().slice(0, 160)}`
 
 export function normalizeTranscript(messages: any[]): NormalizedTranscript {
   const texts: string[] = []
-  let failureSignal: string | null = null
+  let failureSignal: string | null = null // everything but shell exits
+  const shell = new Map<string, string | null>()
   // Corrections come from the user; assistant and synthetic text is skipped.
   const scanPart = (p: any, fromUser: boolean): void => {
     if (!p) return
     if (p.type === "text" && typeof p.text === "string") {
       texts.push(p.text)
-      if (fromUser && !p.synthetic && !failureSignal && looksLikeCorrection(p.text)) failureSignal = "user_correction"
+      if (fromUser && !p.synthetic && !failureSignal && looksLikeCorrection(p.text)) failureSignal = correctionSignal(p.text)
     }
     const state = p.state
     if (state && typeof state === "object") {
@@ -654,7 +694,11 @@ export function normalizeTranscript(messages: any[]): NormalizedTranscript {
       const err = p.error || p?.metadata?.error
       if (err && !failureSignal && !isOwnError(err)) failureSignal = `tool_error: ${String(err).slice(0, 200)}`
       if (p.state === "error" && !failureSignal) failureSignal = "tool_state_error"
-      failureSignal = failureSignal ?? shellFailure(p)
+      const run = shellResult(p)
+      if (run) {
+        shell.delete(run.key) // keep the order of last results
+        shell.set(run.key, run.signal)
+      }
     }
   }
   for (const m of messages ?? []) {
@@ -665,7 +709,8 @@ export function normalizeTranscript(messages: any[]): NormalizedTranscript {
     if (m?.type === "tool" || m?.state) scanPart(m, fromUser)
     if (typeof m?.text === "string") scanPart({ type: "text", text: m.text }, fromUser)
   }
-  return { texts, failureSignal }
+  const unresolved = [...shell.values()].find((s) => s !== null) ?? null
+  return { texts, failureSignal: failureSignal ?? unresolved, otherSignal: failureSignal, shell }
 }
 
 const messageId = (m: any): string | null => m?.id ?? m?.info?.id ?? null
@@ -676,20 +721,30 @@ function isUserInput(m: any): boolean {
   return !Array.isArray(m.parts) || m.parts.some((p: any) => !p?.synthetic)
 }
 
-/** True if the user text that opens `messages` (before any reply) is a correction. */
-function opensWithCorrection(messages: any[]): boolean {
+/** The text the user typed in a message; synthetic parts are left out. */
+function userTexts(m: any): string[] {
+  const texts: unknown[] = [m.text]
+  if (Array.isArray(m.parts)) {
+    for (const p of m.parts) if (p?.type === "text" && !p.synthetic) texts.push(p.text)
+  }
+  return texts.filter((t): t is string => typeof t === "string")
+}
+
+/** The correction in the user text that opens `messages` (before any reply), if any. */
+function openingCorrection(messages: any[]): string | null {
   for (const m of messages) {
     const role = m?.info?.role ?? m?.type
-    if (role === "assistant") return false
+    if (role === "assistant") return null
     if (role !== "user") continue
-    const texts: unknown[] = [m.text]
-    if (Array.isArray(m.parts)) {
-      for (const p of m.parts) if (p?.type === "text" && !p.synthetic) texts.push(p.text)
-    }
-    if (texts.some((t) => typeof t === "string" && looksLikeCorrection(t))) return true
+    const hit = userTexts(m).find(looksLikeCorrection)
+    if (hit !== undefined) return hit
   }
-  return false
+  return null
 }
+
+const collapseSpace = (text: string): string => text.replace(/\s+/g, " ").trim()
+const stripQuotes = (text: string): string =>
+  text.replace(/^["'`“”‘’「」『』]+|["'`“”‘’「」『』]+$/g, "").trim()
 
 /** The messages from the first call of `skill` on; all of them if no call is visible. */
 function sinceSkillCall(messages: any[], skill: string): any[] {
@@ -719,6 +774,18 @@ export function createLoop(deps: LoopDeps) {
   const log: LoopLogger = deps.log ?? (() => {})
   const counters: Record<string, { tool_calls: number; file_edits: number }> = {}
   const pendingThisCall: Record<string, Pending[]> = {}
+  // Hints that are produced once, repeated on every call until the turn ends.
+  const evolutionHints = new Map<string, { skill: string; text: string }>()
+  const devlogHints = new Map<string, string>()
+
+  function forgetHints(sessionId: string): void {
+    evolutionHints.delete(sessionId)
+    devlogHints.delete(sessionId)
+  }
+
+  function forgetEvolutionHint(skill: string): void {
+    for (const [sid, hint] of evolutionHints) if (hint.skill === skill) evolutionHints.delete(sid)
+  }
 
   function debugLog(entry: Record<string, unknown>): void {
     if (!DEBUG) return
@@ -820,27 +887,47 @@ export function createLoop(deps: LoopDeps) {
         )
       }
     }
+    // `_unknown_session` never goes idle, so nothing is remembered for it.
+    const turn = sid && sid !== "_unknown_session" ? sid : null
     if (sid) {
       const my = loadNudge().sessions[sid]
-      if (my && my.file_edits >= 3 && my.last_file_edit_ts && !my.devlog_nudged_at) {
+      const pending = my?.pending_review ?? []
+      if (pending.length > 0) {
+        lines.push(
+          `[정정 확인] 직전 턴에 ${pending.map((s) => `'${s}'`).join(", ")} 스킬을 썼습니다. ` +
+          "사용자의 이번 메시지가 그 결과가 틀렸거나 요구와 다르다고 바로잡는 말이면(예: 빠진 값·잘못 고른 대상·형식이 다름을 지적), " +
+          "작업에 앞서 `report_skill_correction` 도구를 quote에 그 구절을 글자 그대로 넣어 한 번 부르세요. " +
+          "새 지시·추가 요청·질문·점검 결과대로 진행하라는 승인·남의 코드 오류 제보면 부르지 마세요."
+        )
+      }
+      const kept = turn ? devlogHints.get(turn) : undefined
+      if (kept) {
+        lines.push(kept)
+      } else if (my && my.file_edits >= 3 && my.last_file_edit_ts && !my.devlog_nudged_at) {
         try {
           const devlogPath = path.join(process.cwd(), "DEVLOG.md")
           if (fs.existsSync(devlogPath)) {
             const devlogMtime = fs.statSync(devlogPath).mtimeMs
             if (devlogMtime < Date.parse(my.last_file_edit_ts)) {
-              lines.push(
+              const hint = (
                 `[DEVLOG 알림] 이번 세션에서 파일 편집 ${my.file_edits}회 수행했지만 DEVLOG.md가 업데이트되지 않았습니다. ` +
                 "AGENTS.md 규칙에 따라 작업 세션 마무리 시 DEVLOG.md에 항목을 추가하세요 " +
                 "(날짜 / 무엇을 / 왜 이 방식 / 한계·개선 후보)."
               )
+              lines.push(hint)
+              if (turn) devlogHints.set(turn, hint)
               updateSessionState(sid, { devlog_nudged_at: nowIso() })
             }
           }
         } catch { /* best-effort */ }
       }
     }
-    const evoHint = pickEvolutionCandidate()
-    if (evoHint) lines.push(evoHint)
+    let evo = turn ? evolutionHints.get(turn) : undefined
+    if (!evo) {
+      evo = pickEvolutionCandidate() ?? undefined
+      if (evo && turn) evolutionHints.set(turn, evo)
+    }
+    if (evo) lines.push(evo.text)
     return lines.join("\n\n")
   }
 
@@ -872,7 +959,8 @@ export function createLoop(deps: LoopDeps) {
   async function after(tool: string, args: any, callID: string, sid: string): Promise<string | null> {
     try {
       debugLog({ hook: "tool.execute.after", tool, sessionID: sid })
-      bumpCounters(sid, tool)
+      // The correction check must not push a session towards a nudge.
+      if (tool !== "report_skill_correction") bumpCounters(sid, tool)
       const c = counters[sid]
       if (c) updateSessionState(sid, { tool_calls: c.tool_calls, file_edits: c.file_edits })
 
@@ -945,11 +1033,54 @@ export function createLoop(deps: LoopDeps) {
     }
   }
 
+  /** Records a correction the model saw, after checking the quote is the user's own words. */
+  async function reportCorrection(args: any, sid: string): Promise<string> {
+    const refuse = (reason: string, extra: Record<string, unknown> = {}): string =>
+      JSON.stringify({ recorded: false, reason, ...extra })
+    try {
+      const pendingNow = (): string[] => loadNudge().sessions[sid]?.pending_review ?? []
+      const state = loadNudge().sessions[sid]
+      const pending = pendingNow()
+      if (pending.length === 0) return refuse("No skill from the previous turn is awaiting review.")
+      const skill = typeof args?.skill === "string" ? args.skill.trim() : ""
+      if (skill && !pending.includes(skill)) return refuse("That skill is not awaiting review.", { candidates: pending })
+      const quote = stripQuotes(collapseSpace(typeof args?.quote === "string" ? args.quote : ""))
+      if (quote.length < 2) return refuse("`quote` must hold at least 2 characters of the user's message.")
+
+      let msgs: any
+      try { msgs = await deps.readMessages(sid) } catch { msgs = null }
+      if (!Array.isArray(msgs)) return refuse("Could not read the session messages; nothing was recorded.")
+      const at = state?.scored_upto ? msgs.findIndex((m) => messageId(m) === state.scored_upto) : -1
+      // Without the anchor only the latest user message is known to be new.
+      const current = at >= 0 ? msgs.slice(at + 1).filter(isUserInput) : msgs.filter(isUserInput).slice(-1)
+      if (!current.some((m) => userTexts(m).some((t) => collapseSpace(t).includes(quote)))) {
+        return refuse("The quote is not in the user's current message. Copy the words from the user's message exactly.")
+      }
+
+      // Read again: another call may have recorded it while messages loaded.
+      const still = pendingNow()
+      const targets = still.filter((s) => !skill || s === skill)
+      if (targets.length === 0) return refuse("Already recorded.")
+      for (const target of targets) recordOutcome(target, sid, "fail", correctionSignal(quote))
+      const open = Object.entries(loadNudge().sessions[sid]?.open_shell_failures ?? {})
+        .filter(([name]) => !targets.includes(name))
+      updateSessionState(sid, {
+        pending_review: still.filter((s) => !targets.includes(s)),
+        open_shell_failures: open.length === 0 ? null : Object.fromEntries(open),
+      })
+      return JSON.stringify({ recorded: true, skills: targets })
+    } catch (e: any) {
+      return refuse(`Could not record the correction: ${String(e?.message ?? e).slice(0, 120)}`)
+    }
+  }
+
   function endSession(sessionId: string): void {
+    forgetHints(sessionId)
     delete counters[sessionId]
   }
 
   async function idle(sessionId: string): Promise<void> {
+    forgetHints(sessionId)
     delete counters[sessionId]
     try {
       if (loadNudge().sessions[sessionId]?.last_activity_quiet) {
@@ -958,7 +1089,10 @@ export function createLoop(deps: LoopDeps) {
       const state = getSessionState(sessionId)
       const used = state.outcome_recorded ? [] : (state.skills_used ?? [])
       const review = state.pending_review ?? []
-      if (used.length === 0 && review.length === 0) return
+      // Skills still failing only on shell commands, which a later pass can clear.
+      const open = new Map(Object.entries(state.open_shell_failures ?? {})
+        .map(([skill, failures]) => [skill, new Map(Object.entries(failures))]))
+      if (used.length === 0 && review.length === 0 && open.size === 0) return
       let msgs: any[]
       // Unreadable messages: leave the state as is and score at a later idle.
       try { msgs = await deps.readMessages(sessionId) } catch { return }
@@ -966,12 +1100,41 @@ export function createLoop(deps: LoopDeps) {
       const at = state.scored_upto ? msgs.findIndex((m) => messageId(m) === state.scored_upto) : -1
       const fresh = msgs.slice(at + 1)
       // Without the anchor the next turn cannot be located, so no review.
-      if (at >= 0 && review.length > 0 && opensWithCorrection(fresh)) {
-        for (const skill of review) recordOutcome(skill, sessionId, "fail", "user_correction")
+      const correction = at >= 0 && review.length > 0 ? openingCorrection(fresh) : null
+      if (correction !== null) {
+        for (const skill of review) {
+          recordOutcome(skill, sessionId, "fail", correctionSignal(correction))
+          open.delete(skill)
+        }
+      }
+      const { shell } = normalizeTranscript(fresh)
+      for (const [skill, failures] of open) {
+        for (const [key, signal] of failures) {
+          if (shell.get(key) !== null) continue
+          failures.delete(key)
+          retractShellFailure(skill, sessionId, signal, failures.size === 0)
+        }
+        if (failures.size === 0) open.delete(skill)
       }
       for (const skill of used) {
-        const signal = normalizeTranscript(sinceSkillCall(fresh, skill)).failureSignal
-        recordOutcome(skill, sessionId, signal ? "fail" : "ok", signal ?? undefined)
+        const scored = normalizeTranscript(sinceSkillCall(fresh, skill))
+        const failed = [...scored.shell].filter((e): e is [string, string] => e[1] !== null)
+        if (scored.otherSignal) {
+          recordOutcome(skill, sessionId, "fail", scored.otherSignal)
+          open.delete(skill)
+        } else if (failed.length === 0) {
+          recordOutcome(skill, sessionId, "ok")
+        } else {
+          // A fail with nothing open came from something else and is final.
+          const final = !open.has(skill) && loadOutcomes().skills[skill]?.sessions[sessionId] === "fail"
+          const failures = open.get(skill) ?? new Map<string, string>()
+          for (const [key, signal] of failed) {
+            if (failures.has(key)) continue
+            recordOutcome(skill, sessionId, "fail", signal)
+            failures.set(key, signal)
+          }
+          if (!final) open.set(skill, failures)
+        }
       }
       updateSessionState(sessionId, {
         outcome_recorded: true,
@@ -980,6 +1143,9 @@ export function createLoop(deps: LoopDeps) {
         // notices) is still the same turn: keep waiting for the reply.
         pending_review: fresh.some(isUserInput) ? used : [...new Set([...review, ...used])],
         scored_upto: messageId(msgs[msgs.length - 1]),
+        open_shell_failures: open.size === 0
+          ? null
+          : Object.fromEntries([...open].map(([skill, failures]) => [skill, Object.fromEntries(failures)])),
       })
     } catch { /* best-effort */ }
   }
@@ -1059,6 +1225,7 @@ export function createLoop(deps: LoopDeps) {
 
   function optimizeSkill(args: any): string {
     const target = (args?.name ?? "").trim()
+    forgetEvolutionHint(target)
     if (!target) return JSON.stringify({ error: "missing_skill_name", hint: "Call `evolution_status` first to pick the top candidate, then re-invoke with its name." })
     if (!/^[a-z0-9][a-z0-9-]*$/i.test(target)) {
       return JSON.stringify({ error: "invalid_skill_name", hint: `Skill name must match /^[a-z0-9][a-z0-9-]*$/i — got "${target.slice(0, 64)}"` })
@@ -1124,11 +1291,12 @@ export function createLoop(deps: LoopDeps) {
     const name = (args?.name ?? "").trim()
     if (!name) return JSON.stringify({ error: "missing name" })
     markOptimized(name)
+    forgetEvolutionHint(name)
     return JSON.stringify({ ok: true, skill: name, optimized_at: nowIso() })
   }
 
   return {
-    advisory, takeNudge, before, after, idle, endSession,
+    advisory, takeNudge, before, after, idle, endSession, reportCorrection,
     distillSkill, curatorStatus, optimizeSkill, evolutionStatus, markSkillOptimized,
   }
 }

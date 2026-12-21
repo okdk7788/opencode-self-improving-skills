@@ -413,6 +413,8 @@ export type SessionState = {
   pending_review?: string[] | null
   /** Id of the last message seen when outcomes were last scored. */
   scored_upto?: string | null
+  /** Skills whose failure this session rests only on shell commands: command key -> recorded signal. */
+  open_shell_failures?: Record<string, Record<string, string>> | null
 }
 
 export type NudgeConfig = { threshold: number; minEdits: number; readonlyThreshold: number }

@@ -16,7 +16,7 @@ A 6-stage loop runs **entirely in the background**, no user intervention require
 
 4. **DISCOVER** — opencode rescans the skills dir at session start; new skills appear automatically next session.
 
-5. **MEASURE** — `session.idle` records outcome (success/failure proxy) per learned skill used this session, by scanning the messages after the skill was first called for tool error states, failed shell commands (non-zero exit, except exit 1 from search and test commands such as `grep`, `diff` or `[`) and user-correction phrases (Korean + English, user text only). A correction that opens the next user turn also turns that outcome into a failure, and a failure is never overwritten by a later success in the same session. Stored in `skill_outcomes.json`. This is the **GEPA reward signal** that the upstream acquisition-only plugin was missing.
+5. **MEASURE** — `session.idle` records outcome (success/failure proxy) per learned skill used this session, by scanning the messages after the skill was first called for tool error states, failed shell commands (non-zero exit, except exit 1 from search and test commands such as `grep`, `diff` or `[`) and user-correction phrases (Korean + English, user text only). A correction that opens the next user turn also turns that outcome into a failure. Because phrase matching only catches unmistakable wording, the system prompt also asks the model, in the turn after a skill was used, to call `report_skill_correction` with the user's words; the plugin records it only if that quote is really in the user's current message. Only the last result of each shell command (same text and working directory) counts, and when shell commands are the only reason for a failure, passing them in a later turn turns it back into a success. Any other failure is never overwritten by a later success in the same session. Stored in `skill_outcomes.json`. This is the **GEPA reward signal** that the upstream acquisition-only plugin was missing.
 
 6. **EVOLVE** — `pickEvolutionCandidate()` runs on every chat turn. When a learned skill crosses `use ≥ 2 AND fail ≥ 1`, the advisory surfaces `[진화 후보]` and the agent autonomously calls `optimize_skill(name=…)` to run a GEPA-style loop: gather failure traces → generate candidate rewrites → judge against rubric → Pareto-select → diff for **human approval** (never auto-applied).
 
@@ -57,6 +57,7 @@ The plugin registers these tools (callable by the agent, no user prompt needed f
 
 | Tool | Autonomous? | Purpose |
 |---|---|---|
+| `report_skill_correction` | ✅ (asked by the system prompt after a skill was used) | Record that the user corrected the previous result, with their exact words |
 | `distill_skill` | ✅ (via system-prompt nudge) | Trigger the distillation procedure |
 | `curator_status` | on-demand | Show learned skills + usage + idle days, and stale/archive candidates (see below) |
 | `optimize_skill` | ✅ (via evolution-candidate nudge) | Run GEPA-style evolution for one skill |
@@ -111,7 +112,9 @@ The tool computes the candidates; **nothing is moved automatically**. A learned 
 
 - The similarity gate tokenizes English/digit words only. Two skills with Korean descriptions are not compared by description; only name overlap (hyphen-separated English tokens) catches them. Mixed or English descriptions work fully.
 - Relative paths in `apply_patch` headers are resolved against the plugin's working directory (`directory`); this has not been verified against every opencode version.
-- Correction and shell-failure detection are heuristics. Generic requests such as "fix this" are not treated as corrections, and a next-turn correction is missed if the previously scored message is no longer visible (e.g. after compaction).
+- Recorded correction signals keep up to 160 characters of the user's message in `skill_outcomes.json`.
+- `report_skill_correction` depends on the model calling it. The quote check proves the words are the user's, not that they are a correction.
+- Correction and shell-failure detection are heuristics. Generic requests such as "fix this" are not treated as corrections, a command rerun with different text is not recognised as the same one, and a next-turn correction is missed if the previously scored message is no longer visible (e.g. after compaction).
 - A nudge delivered through `context` is not stored in the conversation history.
 - The distiller/user distinction for patches rests on `origin: distilled` in the file, so a user patch made through the agent to a distilled skill is counted as the distiller's.
 
@@ -188,7 +191,7 @@ lives in `index-v2.ts` (exported as `./v2` and `./server`) and exposes the same 
 - `session.hook("context")` for the advisory system part and `session.hook("experimental.step")` for nudge messages; where the host has no step hook (e.g. 2.5.1), `context` appends the nudge to the request and keeps it at the same position until idle
 - `tool.hook("execute.before" / "execute.after")` for backup, validation and telemetry (write/edit/apply_patch/patch tool names and both `filePath`/`path` argument styles are accepted)
 - `session.hook("experimental.idle")` for outcome recording (V2 does not emit idle after interruption, failure or manual compaction, so those sessions are not scored)
-- `tool.transform` for the five custom tools
+- `tool.transform` for the six custom tools
 
 Storage, validation, similarity and evolution logic lives in `shared.ts`,
 which imports neither SDK; the V1 (`index.ts`) and V2 (`index-v2.ts`)

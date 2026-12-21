@@ -42,7 +42,7 @@ test("v2 adapter registers context/step/tool/idle hooks plus custom tools", asyn
   const added: string[] = []
   const options: any[] = []
   getTransform()!({ add: (t: any) => { added.push(t.name); options.push(t.options) } })
-  assert.deepEqual(added.sort(), ["curator_status", "distill_skill", "evolution_status", "mark_skill_optimized", "optimize_skill"])
+  assert.deepEqual(added.sort(), ["curator_status", "distill_skill", "evolution_status", "mark_skill_optimized", "optimize_skill", "report_skill_correction"])
   // Registered as direct tools, not only inside V2 Code Mode.
   assert.ok(options.every((o) => o?.codemode === false))
 
@@ -188,7 +188,7 @@ test("normalizeTranscript ignores completed tools and catches user correction", 
   const completed = normalizeTranscript([{ content: [{ type: "tool", state: { status: "completed" } }] }])
   assert.equal(completed.failureSignal, null)
   const corrected = normalizeTranscript([{ content: [{ type: "text", text: "not that, use X instead" }] }])
-  assert.equal(corrected.failureSignal, "user_correction")
+  assert.ok(corrected.failureSignal?.startsWith("user_correction"))
 })
 
 test("distill_skill and mark_skill_optimized return usable results", async () => {
