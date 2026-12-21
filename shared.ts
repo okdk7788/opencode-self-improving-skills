@@ -672,7 +672,11 @@ export function createLoop(deps: LoopDeps) {
         list = [{ path: abs, op: "update", content: create ? args.newString : undefined }]
       }
     }
-    return list.filter((t) => isSkillPath(t.path))
+    return list.filter((t) => {
+      if (!isSkillPath(t.path)) return false
+      const resolved = path.resolve(t.path)
+      return resolved.startsWith(SKILLS_DIR + path.sep)
+    })
   }
 
   function setQuiet(sid: string): void {
@@ -961,6 +965,13 @@ export function createLoop(deps: LoopDeps) {
     const resolved = path.resolve(skillPath)
     if (!resolved.startsWith(SKILLS_DIR + path.sep)) return JSON.stringify({ error: "path traversal blocked" })
     if (!fs.existsSync(skillPath)) return JSON.stringify({ error: `Skill not found: ${skillPath}` })
+    try {
+      const realRoot = fs.realpathSync(SKILLS_DIR)
+      const realFile = fs.realpathSync(skillPath)
+      if (!realFile.startsWith(realRoot + path.sep)) return JSON.stringify({ error: "path traversal blocked" })
+    } catch {
+      return JSON.stringify({ error: `Skill not found: ${skillPath}` })
+    }
     const outcomes = loadOutcomes()
     const outcome = outcomes.skills[target]
     const usage = (loadUsage()[target] as UsageRecord) ?? null

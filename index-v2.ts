@@ -25,7 +25,9 @@ export function createV2Plugin() {
         baseDir: ctx.location?.directory ?? process.cwd(),
         readMessages: async (sid) => {
           const msgs: any = await ctx.session.context({ sessionID: sid })
-          return Array.isArray(msgs) ? msgs : []
+          if (Array.isArray(msgs)) return msgs
+          if (Array.isArray(msgs?.data)) return msgs.data
+          return []
         },
         log: (level, message) => {
           try { console[level === "error" ? "error" : "log"](`[self-improving-skills] ${message}`) } catch { /* noop */ }
