@@ -257,7 +257,7 @@ export function rollbackSkill(
     if (name) {
       try {
         const prefix = `${name}.`
-        const all = fs.readdirSync(backupDir).filter((f) => f.startsWith(prefix) && f.endsWith(".SKILL.md")).sort()
+        const all = fs.readdirSync(backupDir).filter((f) => f.startsWith(prefix) && /^\d+Z?\.SKILL\.md$/.test(f.slice(prefix.length))).sort()
         const newest = all[all.length - 1]
         if (newest) {
           fs.copyFileSync(path.join(backupDir, newest), filePath)

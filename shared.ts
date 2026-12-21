@@ -116,6 +116,7 @@ export function writeJSONAtomic(file: string, data: unknown): void {
     fs.closeSync(fd)
     fd = null
     fs.renameSync(tmp, file)
+  try { fs.chmodSync(file, 0o600) } catch { /* best-effort */ }
   } catch {
     if (fd !== null) { try { fs.closeSync(fd) } catch { /* noop */ } }
     try { fs.unlinkSync(tmp) } catch { /* noop */ }
@@ -410,9 +411,10 @@ export function backupSkill(filePath: string): string | null {
     const stamp = new Date().toISOString().replace(/[:.]/g, "")
     const dest = path.join(BACKUP_DIR, `${name}.${stamp}.SKILL.md`)
     fs.copyFileSync(filePath, dest)
+    try { fs.chmodSync(dest, 0o600) } catch { /* best-effort */ }
     const prefix = `${name}.`
     const all = fs.readdirSync(BACKUP_DIR)
-      .filter((f: string) => f.startsWith(prefix) && f.endsWith(".SKILL.md"))
+      .filter((f: string) => f.startsWith(prefix) && /^\d+Z?\.SKILL\.md$/.test(f.slice(prefix.length)))
       .sort()
     while (all.length > 10) {
       const old = all.shift()
