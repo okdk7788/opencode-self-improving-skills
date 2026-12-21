@@ -28,6 +28,7 @@ import {
   resetSegment,
   pickNudgeTarget,
   buildNudgeText,
+  isBenignExit,
   DESC_CAP_NEW as CORE_DESC_CAP_NEW,
   BODY_CAP_NEW as CORE_BODY_CAP_NEW,
   type UsageRecord,
@@ -273,11 +274,11 @@ export function recordOutcome(skill: string, sessionId: string, result: "ok" | "
       data.skills[skill] = { ok: 0, fail: 0, last_outcome_at: null, fail_signals: [], sessions: {} }
     }
     const rec = data.skills[skill]
-    // One session = one outcome. Re-evaluation overwrites.
+    // One session = one outcome. Re-evaluation overwrites, but a failure
+    // stays: a later clean turn does not undo it.
     const prev = rec.sessions[sessionId]
-    if (prev !== result) {
+    if (prev !== result && prev !== "fail") {
       if (prev === "ok") rec.ok = Math.max(0, rec.ok - 1)
-      if (prev === "fail") rec.fail = Math.max(0, rec.fail - 1)
       if (result === "ok") rec.ok++
       if (result === "fail") rec.fail++
       rec.sessions[sessionId] = result
@@ -483,15 +484,35 @@ export function precheckContent(file: string, content: string): void {
 // Outcome detection — does the message stream signal failure?
 // ────────────────────────────────────────────────────────────────────────────
 
-export const CORRECTION_PATTERNS = [
-  /\b(아니야|아닙니다|틀렸|틀린|잘못|다시\s*해|다시\s*해줘|그거\s*아니|그건\s*아니|아니라|고쳐|수정해)\b/,
-  /\b(no|wrong|incorrect|not\s+that|that'?s?\s+wrong|try\s+again|do\s+it\s+again|fix\s+this|that'?s?\s+not\s+right)\b/i,
-  /\b(still\s+broken|still\s+failing|still\s+doesn'?t\s+work|여전히\s+안|아직\s+안)\b/i,
+// Hangul is not a word character to `\b`, so Korean patterns use none. Short
+// or ambiguous phrases must open a sentence or clause (`S`); conditionals and
+// "whether …" forms are not corrections.
+const S = String.raw`(?:^|[.!?,\n])\s*`
+const END = String.raw`(?=\s*(?:[.!,\n]|$))`
+const NOT_ASKING = "(?!는지|는가|다면|으면|을지)"
+const atStart = (source: string): RegExp => new RegExp(`${S}(?:${source})`, "i")
+
+export const CORRECTION_PATTERNS: RegExp[] = [
+  // Korean
+  new RegExp(`틀렸${NOT_ASKING}|틀린\\s*(?:것|거)\\s*같`),
+  new RegExp(`잘못\\s*(?:됐|되었|했|나왔|만들었|계산했|이해했)${NOT_ASKING}`),
+  atStart(`아니(?:야|에요|예요)(?![가-힣])|아니${END}|아닙니다|아니\\s+(?=그)`),
+  atStart("(?:그게|그건|그거)\\s*(?:아니|아닌|아닙)"),
+  /다시\s*(?:해|만들어|작성해|짜|써|계산해)\s*(?:줘|주세요|줄래|달라|봐|$|(?=[.!,\n]))/,
+  /(?:여전히|아직도?)\s*안\s*(?:돼|되|됨|됩|나와|나옴|맞)/,
+  // English
+  atStart(`(?:no|wrong|incorrect|not\\s+that)${END}(?!\\s*,\\s*thank)`),
+  atStart("(?:that|this|it)(?:['’]s|\\s+is|\\s+was)\\s+(?:(?:still|also|completely|totally)\\s+)?(?:wrong|incorrect)\\b"),
+  atStart("(?:that|this)(?:['’]s|\\s+is)\\s+not\\s+(?:right|correct|it\\b|what\\b)"),
+  atStart("you(?:['’]ve)?\\s+got\\s+(?:it|that|this)\\s+wrong\\b"),
+  atStart("(?:please\\s+)?(?:try|do\\s+it)\\s+again\\b"),
+  /\bstill\s+(?:broken|failing|not\s+working|(?:doesn['’]?t|does\s+not)\s+work)\b/i,
 ]
 
 export function looksLikeCorrection(text: string): boolean {
   if (!text || text.length > 5000) return false
-  return CORRECTION_PATTERNS.some(re => re.test(text))
+  const prose = text.replace(/```[\s\S]*?```/g, " ").trim()
+  return CORRECTION_PATTERNS.some(re => re.test(prose))
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -600,14 +621,25 @@ export type NormalizedTranscript = { texts: string[]; failureSignal: string | nu
 export const PLUGIN_ERROR_MARK = "[self-improving-skills]"
 const isOwnError = (msg: unknown): boolean => String(msg ?? "").includes(PLUGIN_ERROR_MARK)
 
+/** A shell call that completed with a non-zero exit code that is not a plain "no". */
+function shellFailure(p: any): string | null {
+  const tool = p.name ?? p.tool
+  if (tool !== "shell" && tool !== "bash") return null
+  const exit = p.state?.metadata?.exit
+  if (!Number.isInteger(exit) || exit === 0) return null
+  const command = String(p.state?.input?.command ?? "")
+  return isBenignExit(command, exit) ? null : `shell_exit_${exit}: ${command.slice(0, 160)}`
+}
+
 export function normalizeTranscript(messages: any[]): NormalizedTranscript {
   const texts: string[] = []
   let failureSignal: string | null = null
-  const scanPart = (p: any): void => {
+  // Corrections come from the user; assistant and synthetic text is skipped.
+  const scanPart = (p: any, fromUser: boolean): void => {
     if (!p) return
     if (p.type === "text" && typeof p.text === "string") {
       texts.push(p.text)
-      if (!failureSignal && looksLikeCorrection(p.text)) failureSignal = "user_correction"
+      if (fromUser && !p.synthetic && !failureSignal && looksLikeCorrection(p.text)) failureSignal = "user_correction"
     }
     const state = p.state
     if (state && typeof state === "object") {
@@ -620,15 +652,55 @@ export function normalizeTranscript(messages: any[]): NormalizedTranscript {
       const err = p.error || p?.metadata?.error
       if (err && !failureSignal && !isOwnError(err)) failureSignal = `tool_error: ${String(err).slice(0, 200)}`
       if (p.state === "error" && !failureSignal) failureSignal = "tool_state_error"
+      failureSignal = failureSignal ?? shellFailure(p)
     }
   }
   for (const m of messages ?? []) {
-    if (Array.isArray(m?.parts)) for (const p of m.parts) scanPart(p)
-    if (Array.isArray(m?.content)) for (const p of m.content) scanPart(p)
-    if (m?.type === "tool" || m?.state) scanPart(m)
-    if (typeof m?.text === "string") scanPart({ type: "text", text: m.text })
+    const role = m?.info?.role ?? m?.role ?? m?.type
+    const fromUser = role === undefined || role === "user"
+    if (Array.isArray(m?.parts)) for (const p of m.parts) scanPart(p, fromUser)
+    if (Array.isArray(m?.content)) for (const p of m.content) scanPart(p, fromUser)
+    if (m?.type === "tool" || m?.state) scanPart(m, fromUser)
+    if (typeof m?.text === "string") scanPart({ type: "text", text: m.text }, fromUser)
   }
   return { texts, failureSignal }
+}
+
+const messageId = (m: any): string | null => m?.id ?? m?.info?.id ?? null
+
+/** A message the user wrote, as opposed to assistant or synthetic ones. */
+function isUserInput(m: any): boolean {
+  if ((m?.info?.role ?? m?.type) !== "user") return false
+  return !Array.isArray(m.parts) || m.parts.some((p: any) => !p?.synthetic)
+}
+
+/** True if the user text that opens `messages` (before any reply) is a correction. */
+function opensWithCorrection(messages: any[]): boolean {
+  for (const m of messages) {
+    const role = m?.info?.role ?? m?.type
+    if (role === "assistant") return false
+    if (role !== "user") continue
+    const texts: unknown[] = [m.text]
+    if (Array.isArray(m.parts)) {
+      for (const p of m.parts) if (p?.type === "text" && !p.synthetic) texts.push(p.text)
+    }
+    if (texts.some((t) => typeof t === "string" && looksLikeCorrection(t))) return true
+  }
+  return false
+}
+
+/** The messages from the first call of `skill` on; all of them if no call is visible. */
+function sinceSkillCall(messages: any[], skill: string): any[] {
+  for (let i = 0; i < messages.length; i++) {
+    for (const key of ["parts", "content"]) {
+      const parts = messages[i]?.[key]
+      if (!Array.isArray(parts)) continue
+      const at = parts.findIndex((p: any) =>
+        p?.type === "tool" && (p.name ?? p.tool) === "skill" && (p.state?.input?.name ?? p.state?.input?.id) === skill)
+      if (at >= 0) return [{ ...messages[i], [key]: parts.slice(at) }, ...messages.slice(i + 1)]
+    }
+  }
+  return messages
 }
 
 export type SessionReader = (sessionID: string) => Promise<any[]>
@@ -826,9 +898,12 @@ export function createLoop(deps: LoopDeps) {
         if (learned.has(name)) {
           bumpUsage(name, "use")
           const state = getSessionState(sid)
-          if (!state.skills_used.includes(name)) {
-            updateSessionState(sid, { skills_used: [...state.skills_used, name], outcome_recorded: false })
-          }
+          // Using a skill again reopens scoring; skills already scored are dropped.
+          const open = state.outcome_recorded ? [] : state.skills_used
+          updateSessionState(sid, {
+            skills_used: open.includes(name) ? open : [...open, name],
+            outcome_recorded: false,
+          })
         }
       }
 
@@ -879,17 +954,31 @@ export function createLoop(deps: LoopDeps) {
         updateSessionState(sessionId, { last_activity_quiet: false })
       }
       const state = getSessionState(sessionId)
-      if (state.outcome_recorded) return
-      const used = state.skills_used ?? []
-      if (used.length === 0) return
-      let failureSignal: string | null = null
-      try {
-        const msgs = await deps.readMessages(sessionId)
-        failureSignal = normalizeTranscript(msgs.slice(-30)).failureSignal
-      } catch { /* best-effort */ }
-      const result: "ok" | "fail" = failureSignal ? "fail" : "ok"
-      for (const skill of used) recordOutcome(skill, sessionId, result, failureSignal ?? undefined)
-      updateSessionState(sessionId, { outcome_recorded: true })
+      const used = state.outcome_recorded ? [] : (state.skills_used ?? [])
+      const review = state.pending_review ?? []
+      if (used.length === 0 && review.length === 0) return
+      let msgs: any[]
+      // Unreadable messages: leave the state as is and score at a later idle.
+      try { msgs = await deps.readMessages(sessionId) } catch { return }
+      if (!Array.isArray(msgs)) return
+      const at = state.scored_upto ? msgs.findIndex((m) => messageId(m) === state.scored_upto) : -1
+      const fresh = at >= 0 ? msgs.slice(at + 1) : msgs.slice(-30)
+      // Without the anchor the next turn cannot be located, so no review.
+      if (at >= 0 && review.length > 0 && opensWithCorrection(fresh)) {
+        for (const skill of review) recordOutcome(skill, sessionId, "fail", "user_correction")
+      }
+      for (const skill of used) {
+        const signal = normalizeTranscript(sinceSkillCall(fresh, skill)).failureSignal
+        recordOutcome(skill, sessionId, signal ? "fail" : "ok", signal ?? undefined)
+      }
+      updateSessionState(sessionId, {
+        outcome_recorded: true,
+        skills_used: [],
+        // An idle without new user input (repeated idle events, background
+        // notices) is still the same turn: keep waiting for the reply.
+        pending_review: fresh.some(isUserInput) ? used : [...new Set([...review, ...used])],
+        scored_upto: messageId(msgs[msgs.length - 1]),
+      })
     } catch { /* best-effort */ }
   }
 

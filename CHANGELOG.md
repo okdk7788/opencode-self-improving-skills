@@ -12,6 +12,14 @@
 - Errors the plugin raises itself (a refused or rolled-back SKILL.md) no longer count as a failure of the skill in use.
 - State files and backups are written with owner-only permissions.
 
+### Fixed
+- Nudges now reach hosts without the `experimental.step` hook (e.g. OpenCode 2.5.1), through the `context` hook.
+- Korean user corrections are detected (the old `\b` patterns never matched), and English "no"/"wrong" no longer match ordinary sentences. Assistant and synthetic text is ignored.
+- A correction in the next user turn now counts against the skill used in the previous one; a failure is not overwritten by a later success, and using a skill again scores it again.
+- Only activity after a skill's use is scored, and outcome recording is deferred when messages cannot be read.
+- Shell commands with a non-zero exit code count as failures, except exit 1 from search and test commands.
+- V1 reads the last 200 messages (was 30), so the start of a long turn is not cut off.
+
 ## 0.2.0
 
 Ports the Claude Code original's 0.10 → 0.18.2 changes for the distillation loop (`claude-code-self-improving-skills`).

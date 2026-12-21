@@ -54,7 +54,7 @@ export const SelfImprovingSkills: Plugin = async ({ client, directory }) => {
   const loop = createLoop({
     baseDir: directory || process.cwd(),
     readMessages: async (sid) => {
-      const resp: any = await (client as any).session.messages({ path: { id: sid }, query: { limit: 30 } })
+      const resp: any = await (client as any).session.messages({ path: { id: sid }, query: { limit: 200 } })
       return (resp?.data ?? resp ?? []) as any[]
     },
     log: (level, message) => {

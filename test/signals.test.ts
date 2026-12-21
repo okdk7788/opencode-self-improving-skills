@@ -1,0 +1,270 @@
+import test, { after } from "node:test"
+import assert from "node:assert/strict"
+import * as fs from "fs"
+import * as os from "os"
+import * as path from "path"
+
+const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "sis-signals-"))
+process.env.HOME = tmpHome
+after(() => fs.rmSync(tmpHome, { recursive: true, force: true }))
+
+const { createV2Plugin } = await import("../index-v2.ts")
+const shared = await import("../shared.ts")
+const { isBenignExit } = await import("../core.ts")
+
+for (const name of ["alpha", "beta"]) {
+  const dir = path.join(shared.SKILLS_DIR, name)
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: short\n---\nbody\n`)
+}
+
+test("looksLikeCorrection: corrections", () => {
+  for (const text of [
+    "틀렸어. 다시 해줘", "틀렸어", "잘못됐어", "결과가 잘못 나왔어", "아니야", "아니, 합계를 빼라고", "그게 아니라 표로 줘",
+    "그건 아니지", "다시 해줘", "다시 만들어줘", "여전히 안 돼", "아직도 안 돼", "답이 틀린 것 같아",
+    "that is wrong", "That's wrong", "No, use a table", "no", "No. That's not it", "wrong", "you got it wrong",
+    "this is incorrect", "not that, use X instead", "that's not right", "that's not what I asked", "try again",
+    "do it again", "still broken", "it still doesn't work", "still failing", "아니야 표로 줘",
+  ]) assert.equal(shared.looksLikeCorrection(text), true, text)
+})
+
+test("looksLikeCorrection: ordinary messages", () => {
+  for (const text of [
+    "고마워", "틀린 데가 없네", "틀렸는지 확인해줘", "잘못된 부분이 있는지 봐줘", "잘못된 게 없네", "별거 아니야",
+    "A가 아니라 B인 경우도 처리하는 함수를 새로 만들어줘", "이 파일도 수정해줘", "README의 오타를 고쳐줘",
+    "There is no file", "no problem, thanks", "No worries", "No issues, thanks", "add a no-cache header",
+    "what is wrong with this server?", "fix this typo in README", "check whether the answer is wrong",
+    "handle incorrect input", "고쳐줘", "수정해줘", "fix this", "```\nwrong\n```",
+  ]) assert.equal(shared.looksLikeCorrection(text), false, text)
+})
+
+test("isBenignExit: a probe saying no", () => {
+  for (const command of [
+    "grep foo a.txt", 'cd src && grep -rn "a && b; c" . 2>&1', "cat x | grep foo", "rg 'a|b' src", "ls; grep x f",
+    "npm test || grep x log", "diff a b", "git -C r diff --exit-code", "[ -f x ]", "[[ -f x && -d y ]]",
+    "command -v bun", "LC_ALL=C /usr/bin/grep x f", "timeout 5 grep x f", 'for f in *; do grep x "$f"; done',
+  ]) assert.equal(isBenignExit(command, 1), true, command)
+})
+
+test("isBenignExit: failures", () => {
+  for (const [command, exit] of [
+    ["grep foo none.txt", 2], ["wc -l none", 1], ["npm test", 1], ["npm test && grep ok log", 1],
+    ["grep x f; npm test", 1], ["grep x f | wc -l none", 1], ["set -e; npm test; grep x f", 1], ['echo "grep"; false', 1],
+    ["timeout 5 grep x f", 124], ['bash -c "grep x f"', 1], ["", 1], ["ls | xargs grep x", 123],
+    ['x="$(npm test)" && grep a b', 1], ["(npm test) && grep a b", 1], ["grep a <<EOF\nx\nEOF", 1],
+    ["set -o pipefail; npm test | grep x", 1], ["npm test & grep x f", 1],
+  ] as const) assert.equal(isBenignExit(command, exit), false, command)
+})
+
+async function host(step = false) {
+  const hooks: Record<string, any> = {}
+  const toolHooks: Record<string, any> = {}
+  const state: { messages: any[]; fail: boolean } = { messages: [], fail: false }
+  const ctx: any = {
+    location: { directory: tmpHome },
+    session: {
+      // A 2.5.1 host silently ignores `experimental.step`.
+      hook: async (name: string, cb: any) => {
+        if (step || name !== "experimental.step") hooks[name] = cb
+        return { dispose: async () => {} }
+      },
+      context: async () => { if (state.fail) throw new Error("unavailable"); return state.messages },
+    },
+    tool: {
+      hook: async (name: string, cb: any) => { toolHooks[name] = cb; return { dispose: async () => {} } },
+      transform: async () => ({ dispose: async () => {} }),
+    },
+  }
+  await createV2Plugin().setup(ctx)
+  const use = (sid: string, name: string) => toolHooks["execute.after"]({
+    tool: "skill", id: `c-${sid}`, sessionID: sid, input: { id: name }, status: "completed", result: { content: "ok" },
+  })
+  const idle = () => (sid: string) => hooks["experimental.idle"]({ sessionID: sid })
+  return { hooks, state, use, idle: idle() }
+}
+
+let id = 0
+const user = (text: string) => ({ id: `m${++id}`, type: "user", text })
+const assistant = (...content: any[]) => ({ id: `m${++id}`, type: "assistant", content })
+const say = (text: string) => ({ type: "text", text })
+const call = (name: string) => ({ type: "tool", name: "skill", state: { status: "completed", input: { id: name } } })
+const sh = (command: string, exit: number) => ({ type: "tool", name: "shell", state: { status: "completed", input: { command }, metadata: { exit } } })
+const boom = { type: "tool", name: "read", state: { status: "error", error: { message: "boom" } } }
+const outcome = (sid: string, name = "alpha") => shared.loadOutcomes().skills[name]?.sessions[sid]
+
+function fill(sid: string) {
+  shared.updateSessionState(sid, { tool_calls: shared.READONLY_THRESHOLD, seg_start: { tool_calls: 0, file_edits: 0 } })
+}
+const msg = (text: string) => ({ role: "user", content: [say(text)] })
+
+test("context delivers the nudge and keeps it in place until idle", async () => {
+  const h = await host()
+  const sid = "s-context-nudge"
+  fill(sid)
+  const run = async (n: number) => {
+    const req = { sessionID: sid, system: [], messages: Array.from({ length: n }, (_, i) => msg(`m${i}`)) as any[] }
+    await h.hooks.context(req)
+    return req.messages
+  }
+  const first = await run(2)
+  assert.equal(first.length, 3)
+  assert.match(first[2].content[0].text, /SELF-IMPROVEMENT NUDGE/)
+  const second = await run(4)
+  assert.equal(second.length, 5)
+  assert.deepEqual(second[2], first[2])
+  assert.equal((await run(1)).length, 1, "dropped after compaction")
+  fill(sid)
+  assert.equal((await run(2)).length, 3)
+  await h.idle(sid)
+  assert.equal((await run(3)).length, 3)
+})
+
+test("context does not consume the nudge without messages or a session id", async () => {
+  const h = await host()
+  const sid = "s-context-none"
+  fill(sid)
+  await h.hooks.context({ sessionID: sid, system: [] })
+  await h.hooks.context({ system: [], messages: [] })
+  const req = { sessionID: sid, system: [], messages: [] as any[] }
+  await h.hooks.context(req)
+  assert.equal(req.messages.length, 1)
+})
+
+test("a nudge taken by the step hook is not repeated by context", async () => {
+  const h = await host(true)
+  const sid = "s-step-first"
+  fill(sid)
+  const step = { sessionID: sid, messages: [] as any[] }
+  await h.hooks["experimental.step"](step)
+  assert.equal(step.messages.length, 1)
+  const req = { sessionID: sid, system: [], messages: [msg("hi")] as any[] }
+  await h.hooks.context(req)
+  assert.equal(req.messages.length, 1)
+})
+
+for (const reuse of [false, true]) {
+  test(`a correction in the next turn fails the skill (${reuse ? "called again" : "not called again"})`, async () => {
+    const h = await host()
+    const sid = `s-next-turn-${reuse}`
+    h.state.messages = [user("do it"), assistant(call("alpha"), say("done"))]
+    await h.use(sid, "alpha")
+    await h.idle(sid)
+    assert.equal(outcome(sid), "ok")
+    // A new adapter instance: the pending review comes from the state file.
+    const again = await host()
+    again.state.messages = [...h.state.messages, user("틀렸어"), assistant(...(reuse ? [call("alpha")] : []), say("fixed"))]
+    if (reuse) await again.use(sid, "alpha")
+    await again.idle(sid)
+    assert.equal(outcome(sid), "fail")
+    assert.equal(shared.loadOutcomes().skills.alpha.fail_signals[0], "user_correction")
+  })
+}
+
+test("a repeated idle without user input keeps the pending review", async () => {
+  const h = await host()
+  const sid = "s-repeated-idle"
+  h.state.messages = [user("do it"), assistant(call("alpha"))]
+  await h.use(sid, "alpha")
+  await h.idle(sid)
+  await h.idle(sid)
+  h.state.messages.push({ id: `m${++id}`, type: "synthetic", text: "background job finished" }, assistant(say("noted")))
+  await h.idle(sid)
+  assert.equal(outcome(sid), "ok")
+  h.state.messages.push(user("틀렸어"), assistant(say("sorry")))
+  await h.idle(sid)
+  assert.equal(outcome(sid), "fail")
+})
+
+test("a correction two turns later is not attributed", async () => {
+  const h = await host()
+  const sid = "s-third-turn"
+  h.state.messages = [user("do it"), assistant(call("alpha"))]
+  await h.use(sid, "alpha")
+  await h.idle(sid)
+  h.state.messages.push(user("thanks"), assistant(say("ok")))
+  await h.idle(sid)
+  h.state.messages.push(user("틀렸어"), assistant(say("sorry")))
+  await h.idle(sid)
+  assert.equal(outcome(sid), "ok")
+})
+
+async function score(sid: string, messages: any[], names = ["alpha"]) {
+  const h = await host()
+  h.state.messages = messages
+  for (const n of names) await h.use(sid, n)
+  await h.idle(sid)
+  return outcome(sid)
+}
+
+test("only activity after the skill call is scored", async () => {
+  assert.equal(await score("s-before", [user("go"), assistant(boom, call("alpha"), say("that is wrong"))]), "ok")
+  assert.equal(await score("s-after", [user("go"), assistant(call("alpha"), boom)]), "fail")
+  assert.equal(await score("s-synth", [user("go"), assistant(call("alpha")), { id: "x", type: "synthetic", text: "틀렸어" }]), "ok")
+})
+
+test("shell exit codes", async () => {
+  assert.equal(await score("s-wc", [assistant(call("alpha"), sh("wc -l none", 1))]), "fail")
+  assert.equal(shared.loadOutcomes().skills.alpha.fail_signals[0], "shell_exit_1: wc -l none")
+  assert.equal(await score("s-grep", [assistant(call("alpha"), sh("grep x f", 1))]), "ok")
+  assert.equal(await score("s-empty", []), "ok")
+})
+
+test("a correction at the start of a long turn is found", async () => {
+  const h = await host()
+  const sid = "s-long"
+  h.state.messages = [user("do it"), assistant(call("alpha"))]
+  await h.use(sid, "alpha")
+  await h.idle(sid)
+  h.state.messages.push(user("틀렸어"), ...Array.from({ length: 60 }, () => assistant(say("working"))))
+  await h.idle(sid)
+  assert.equal(outcome(sid), "fail")
+})
+
+test("an unreadable transcript defers scoring", async () => {
+  const h = await host()
+  const sid = "s-defer"
+  h.state.messages = [assistant(call("alpha"), boom)]
+  await h.use(sid, "alpha")
+  h.state.fail = true
+  await h.idle(sid)
+  assert.equal(outcome(sid), undefined)
+  assert.equal(shared.getSessionState(sid).outcome_recorded, false)
+  h.state.fail = false
+  await h.idle(sid)
+  assert.equal(outcome(sid), "fail")
+})
+
+test("skills scored in an old state are not scored again", async () => {
+  const h = await host()
+  const sid = "s-old-state"
+  shared.updateSessionState(sid, { skills_used: ["beta"], outcome_recorded: true })
+  await h.use(sid, "alpha")
+  assert.deepEqual(shared.getSessionState(sid).skills_used, ["alpha"])
+})
+
+test("V1 shapes: next-turn correction and shell exit", async () => {
+  const messages: any[] = []
+  const loop = shared.createLoop({ baseDir: tmpHome, readMessages: async () => messages })
+  const v1 = (role: string, ...parts: any[]) => ({ info: { id: `v${++id}`, role }, parts })
+  const skill = { type: "tool", tool: "skill", state: { status: "completed", input: { name: "alpha" } } }
+  const bash = (command: string) => ({ type: "tool", tool: "bash", state: { status: "completed", input: { command }, metadata: { exit: 1 } } })
+
+  const sid = "s-v1-correction"
+  messages.push(v1("user", say("go")), v1("assistant", skill, bash("grep x f")))
+  await loop.after("skill", { name: "alpha" }, "c1", sid)
+  await loop.idle(sid)
+  assert.equal(outcome(sid), "ok")
+  messages.push(v1("user", { type: "text", text: "틀렸어", synthetic: true }), v1("assistant", say("that is wrong")))
+  await loop.after("skill", { name: "alpha" }, "c2", sid)
+  await loop.idle(sid)
+  assert.equal(outcome(sid), "ok", "synthetic and assistant text are not corrections")
+  messages.push(v1("user", say("아니야")))
+  await loop.idle(sid)
+  assert.equal(outcome(sid), "fail")
+
+  messages.length = 0
+  messages.push(v1("assistant", skill, bash("npm test")))
+  await loop.after("skill", { name: "alpha" }, "c3", "s-v1-shell")
+  await loop.idle("s-v1-shell")
+  assert.equal(outcome("s-v1-shell"), "fail")
+})

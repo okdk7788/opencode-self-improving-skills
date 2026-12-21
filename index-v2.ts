@@ -6,7 +6,8 @@
  *
  * Differences from V1 that matter:
  * - Advisory goes into `context.system` (not persisted history).
- * - Nudges go into `experimental.step` messages.
+ * - Nudges go into `experimental.step` messages; hosts without that hook get
+ *   them from the `context` hook instead.
  * - `execute.after` cannot reject a tool call in V2, so validation failures
  *   roll the file back and append the error to the tool result instead of
  *   throwing.
@@ -37,11 +38,26 @@ export function createV2Plugin() {
       const registrations: Array<{ dispose: () => Promise<void> }> = []
       const track = async (p: Promise<{ dispose: () => Promise<void> }>) => { registrations.push(await p) }
 
+      // Nudges delivered through `context` are not stored in history, so they
+      // are re-inserted at the same position until the turn goes idle.
+      const carried = new Map<string, { index: number; text: string }>()
+
       // Advisory: system part, not history.
       await track(ctx.session.hook("context", (req) => {
         try {
           req.system.push({ type: "text", text: loop.advisory(req.sessionID ?? null) })
         } catch { /* advisory is best-effort */ }
+        try {
+          const sid: string | undefined = req.sessionID
+          const messages: any = req.messages
+          if (!sid || !Array.isArray(messages)) return
+          const nudge = loop.takeNudge(sid)
+          if (nudge) carried.set(sid, { index: messages.length, text: nudge.text })
+          const kept = carried.get(sid)
+          if (!kept) return
+          if (messages.length < kept.index) { carried.delete(sid); return } // compacted
+          messages.splice(kept.index, 0, { role: "user", content: [{ type: "text", text: kept.text }] })
+        } catch { /* best-effort */ }
       }))
 
       // High-visibility nudge: synthetic message before the step.
@@ -89,6 +105,7 @@ export function createV2Plugin() {
       await track(ctx.session.hook("experimental.idle", async (idle) => {
         const sessionId: string | undefined = idle.sessionID
         if (!sessionId) return
+        carried.delete(sessionId)
         await loop.idle(sessionId)
       }))
 

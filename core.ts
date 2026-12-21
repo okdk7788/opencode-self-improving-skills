@@ -409,6 +409,10 @@ export type SessionState = {
   last_updated: string
   seg_start?: { tool_calls: number; file_edits: number } | null
   last_activity_quiet?: boolean | null
+  /** Skills scored at the last idle; a correction opening the next turn still counts against them. */
+  pending_review?: string[] | null
+  /** Id of the last message seen when outcomes were last scored. */
+  scored_upto?: string | null
 }
 
 export type NudgeConfig = { threshold: number; minEdits: number; readonlyThreshold: number }
@@ -483,4 +487,166 @@ export function buildNudgeText(t: NudgeTarget): string {
     "- 재사용 가능한 기법이 있다면 → `distill_skill` 툴 호출 또는 `skill-distiller` 스킬 로드" +
     tail
   )
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Shell exit codes: when is non-zero just a "no"?
+// ────────────────────────────────────────────────────────────────────────────
+
+/** Commands whose exit 1 means "no match / differs / false". */
+const PROBE_COMMANDS: ReadonlySet<string> = new Set([
+  "grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "diff", "cmp", "test", "[", "[[", "which", "type", "pgrep",
+])
+/** Commands that practically never exit 1, so they cannot be the source of it. */
+const QUIET_COMMANDS: ReadonlySet<string> = new Set(["cd", "echo", "printf", "export", "true", "pwd"])
+
+type ShellList = { words: string[]; op: string }[]
+
+/**
+ * Splits a command line into simple commands, each with the operator that
+ * follows it. Returns null for constructs whose exit status is not readable
+ * from the text (substitution, heredoc, grouping, background jobs).
+ */
+function splitShell(command: string): ShellList | null {
+  const out: ShellList = []
+  let words: string[] = []
+  let word: string | null = null
+  let inTest = false
+  const endWord = (): void => {
+    if (word === null) return
+    if (word === "[[") inTest = true
+    else if (word === "]]") inTest = false
+    words.push(word)
+    word = null
+  }
+  const endCommand = (op: string): void => {
+    endWord()
+    out.push({ words, op })
+    words = []
+  }
+  const add = (s: string): void => { word = (word ?? "") + s }
+
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]
+    const next = command[i + 1] ?? ""
+    if (c === "\\") {
+      if (next !== "\n") add(next)
+      i++
+    } else if (c === "'") {
+      const end = command.indexOf("'", i + 1)
+      if (end < 0) return null
+      add(command.slice(i + 1, end))
+      i = end
+    } else if (c === '"') {
+      let j = i + 1
+      add("")
+      for (; j < command.length && command[j] !== '"'; j++) {
+        if (command[j] === "\\") add(command[++j] ?? "")
+        else if (command[j] === "`" || (command[j] === "$" && command[j + 1] === "(")) return null
+        else add(command[j])
+      }
+      if (j >= command.length) return null
+      i = j
+    } else if (c === " " || c === "\t" || c === "\r") {
+      endWord()
+    } else if (c === "#" && word === null) {
+      while (i + 1 < command.length && command[i + 1] !== "\n") i++
+    } else if (c === "`" || (c === "$" && next === "(") || (c === "<" && next === "<")) {
+      return null
+    } else if (inTest && (c === "(" || c === ")" || c === "&" || c === "|")) {
+      add(c)
+    } else if (c === "(" || c === ")") {
+      return null
+    } else if (c === ";" || c === "\n") {
+      endCommand(";")
+    } else if (c === "&") {
+      if (next === "&") { endCommand("&&"); i++ }
+      else if (next === ">" || /[<>]$/.test(word ?? "")) add(c) // 2>&1, &>file
+      else return null
+    } else if (c === "|") {
+      if (/>$/.test(word ?? "")) add(c) // >|file
+      else if (next === "|") { endCommand("||"); i++ }
+      else { endCommand("|"); if (next === "&") i++ }
+    } else {
+      add(c)
+    }
+  }
+  endCommand(";")
+  return out
+}
+
+/** Drops `VAR=x`, `!`, `do` and wrappers such as sudo or `timeout N`. */
+function stripPrefixes(words: string[]): string[] {
+  let i = 0
+  for (;;) {
+    const w = words[i]
+    if (w === undefined) break
+    if (/^[A-Za-z_]\w*\+?=/.test(w) || ["!", "do", "sudo", "time", "env"].includes(w)) i++
+    else if (w === "command" && !/^-[vV]$/.test(words[i + 1] ?? "")) i++
+    else if (w === "nice") i += words[i + 1] === "-n" ? 3 : 1
+    else if (w === "timeout" && /^\d+(\.\d+)?[smhd]?$/.test(words[i + 1] ?? "")) i += 2
+    else break
+  }
+  return words.slice(i)
+}
+
+function isProbe(words: string[]): boolean {
+  const name = (words[0] ?? "").split("/").pop() ?? ""
+  if (PROBE_COMMANDS.has(name)) return true
+  if (name === "command") return /^-[vV]$/.test(words[1] ?? "")
+  if (name !== "git") return false
+  let i = 1
+  while (words[i] === "-C" || words[i] === "-c" || words[i] === "--no-pager") i += words[i] === "--no-pager" ? 1 : 2
+  const sub = words[i]
+  const rest = words.slice(i + 1)
+  if (sub === "grep" || sub === "diff" || sub === "check-ignore" || sub === "show-ref") return true
+  if (sub === "merge-base") return rest.includes("--is-ancestor")
+  return sub === "config" && rest.some((a) => a.startsWith("--get"))
+}
+
+/**
+ * True only when `exit` is 1 and the command line shows that it can only have
+ * come from a search or test command. Anything uncertain is false.
+ */
+export function isBenignExit(command: string, exit: number): boolean {
+  if (exit !== 1) return false
+  const list = splitShell(command)
+  if (!list) return false
+
+  for (const { words } of list) {
+    const w = stripPrefixes(words)
+    if (["if", "while", "until", "case"].includes(w[0])) return false
+    if (w[0] === "set" && w.some((a) => a === "pipefail" || a === "errexit" || /^-[A-Za-z]*e/.test(a))) return false
+  }
+
+  // Group into `;` / newline segments; the last one decides the status.
+  const segments: ShellList[] = []
+  let segment: ShellList = []
+  for (const cmd of list) {
+    segment.push(cmd)
+    if (cmd.op !== ";") continue
+    if (segment.some((c) => c.words.length > 0)) segments.push(segment)
+    segment = []
+  }
+  // A `for` loop ends with the status of the last command in its body.
+  while (segments.length > 1) {
+    const tail = segments[segments.length - 1]
+    if (tail.length !== 1 || tail[0].words[0] !== "done") break
+    segments.pop()
+  }
+  let last = segments[segments.length - 1]
+  if (!last) return false
+
+  const or = last.map((c) => c.op).lastIndexOf("||")
+  if (or >= 0) last = last.slice(or + 1)
+
+  // Each `&&` operand is a candidate; a pipeline reports its last command.
+  let probed = false
+  for (const cmd of last) {
+    if (cmd.op === "|") continue
+    const w = stripPrefixes(cmd.words)
+    if (isProbe(w)) probed = true
+    else if (!QUIET_COMMANDS.has(w[0])) return false
+  }
+  return probed
 }
