@@ -92,8 +92,12 @@ export function createV2Plugin() {
         await loop.idle(sessionId)
       }))
 
+      // Direct tools, as on V1: the advisory and nudges name them, and V2
+      // otherwise offers plugin tools only inside Code Mode (`execute`).
+      const direct = { codemode: false } as const
       await track(ctx.tool.transform((editor) => {
         editor.add({
+          options: direct,
           name: "distill_skill",
           description:
             "Trigger the self-improvement loop: distill reusable techniques from the current session into a learned skill. " +
@@ -110,6 +114,7 @@ export function createV2Plugin() {
         })
 
         editor.add({
+          options: direct,
           name: "curator_status",
           description:
             "Show the state of the learned-skill library: usage counts, idle days, and stale/archive candidates " +
@@ -122,6 +127,7 @@ export function createV2Plugin() {
         })
 
         editor.add({
+          options: direct,
           name: "optimize_skill",
           description:
             "GEPA-style skill evolution: gather failure traces for a skill → generate candidate rewrites → judge against rubric → pick Pareto-best → return diff for human approval. " +
@@ -137,6 +143,7 @@ export function createV2Plugin() {
         })
 
         editor.add({
+          options: direct,
           name: "evolution_status",
           description:
             "Show outcome stats (success/failure counts) and optimization-candidate ranking for learned skills. " +
@@ -148,6 +155,7 @@ export function createV2Plugin() {
         })
 
         editor.add({
+          options: direct,
           name: "mark_skill_optimized",
           description:
             "INTERNAL — call this after applying an optimized rewrite to a skill, so the plugin records the optimization timestamp. " +
