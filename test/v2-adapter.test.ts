@@ -146,9 +146,12 @@ test("backup retention and stale restore match real timestamp names", async () =
   shared.backupSkill(file)
   const left = fs.readdirSync(shared.BACKUP_DIR).filter((f) => f.startsWith("demo2."))
   assert.equal(left.length, 10)
+  assert.ok(left.some((f) => fs.readFileSync(path.join(shared.BACKUP_DIR, f), "utf-8") === "current"), "new backup survives retention")
+  const expected = fs.readFileSync(path.join(shared.BACKUP_DIR, left[left.length - 1]), "utf-8")
   fs.writeFileSync(file, "broken")
   const outcome = core.rollbackSkill(file, null, undefined, shared.CANDIDATES_DIR, shared.BACKUP_DIR)
   assert.equal(outcome, "restored-stale")
+  assert.equal(fs.readFileSync(file, "utf-8"), expected)
 })
 
 test("normalizeTranscript ignores completed tools and catches user correction", async () => {

@@ -16,7 +16,7 @@ A 6-stage loop runs **entirely in the background**, no user intervention require
 
 4. **DISCOVER** — opencode rescans the skills dir at session start; new skills appear automatically next session.
 
-5. **MEASURE** — `session.idle` records outcome (success/failure proxy) per learned skill used this session, by scanning the last 30 message parts for `is_error` tool results or user-correction phrases (Korean + English). Stored in `skill_outcomes.json`. This is the **GEPA reward signal** that the upstream acquisition-only plugin was missing.
+5. **MEASURE** — `session.idle` records outcome (success/failure proxy) per learned skill used this session, by scanning recent messages for tool error states or user-correction phrases (Korean + English). Stored in `skill_outcomes.json`. This is the **GEPA reward signal** that the upstream acquisition-only plugin was missing.
 
 6. **EVOLVE** — `pickEvolutionCandidate()` runs on every chat turn. When a learned skill crosses `use ≥ 2 AND fail ≥ 1`, the advisory surfaces `[진화 후보]` and the agent autonomously calls `optimize_skill(name=…)` to run a GEPA-style loop: gather failure traces → generate candidate rewrites → judge against rubric → Pareto-select → diff for **human approval** (never auto-applied).
 
@@ -150,7 +150,7 @@ npm test          # node --test test/*.test.ts (Node 24+, runs .ts directly)
 npm run typecheck
 ```
 
-Pure logic is in `core.ts` and `similarity.ts` (Node built-ins only, paths as arguments); `index.ts` exports only the plugin. `test/hooks.test.ts` points `HOME` at a temp dir, so it never touches real state files.
+Pure logic is in `core.ts` and `similarity.ts`; the SDK-independent loop is in `shared.ts`, with thin V1 (`index.ts`) and V2 (`index-v2.ts`) adapters. `index.ts` exports only the plugin. Tests point `HOME` at a temp dir, so they never touch real state files.
 
 ## Why TypeScript, not Python (like the Claude original)
 
