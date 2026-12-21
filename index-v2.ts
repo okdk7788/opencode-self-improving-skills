@@ -19,7 +19,7 @@ import { ensureDirs, createLoop } from "./shared.ts"
 export function createV2Plugin() {
   return Plugin.define({
     id: "self-improving-skills",
-    async setup(ctx: any) {
+    async setup(ctx: Plugin.Context) {
       ensureDirs()
       const loop = createLoop({
         baseDir: ctx.location?.directory ?? process.cwd(),
@@ -38,14 +38,14 @@ export function createV2Plugin() {
       const track = async (p: Promise<{ dispose: () => Promise<void> }>) => { registrations.push(await p) }
 
       // Advisory: system part, not history.
-      await track(ctx.session.hook("context", (req: any) => {
+      await track(ctx.session.hook("context", (req) => {
         try {
           req.system.push({ type: "text", text: loop.advisory(req.sessionID ?? null) })
         } catch { /* advisory is best-effort */ }
       }))
 
       // High-visibility nudge: synthetic message before the step.
-      await track(ctx.session.hook("experimental.step", (step: any) => {
+      await track(ctx.session.hook("experimental.step", (step) => {
         try {
           const nudge = loop.takeNudge(step.sessionID ?? null)
           if (nudge) {
@@ -54,7 +54,7 @@ export function createV2Plugin() {
         } catch { /* best-effort */ }
       }))
 
-      await track(ctx.tool.hook("execute.before", (input: any) => {
+      await track(ctx.tool.hook("execute.before", (input) => {
         try {
           loop.before(input.tool, input.input, input.id)
         } catch (e) {
@@ -62,36 +62,37 @@ export function createV2Plugin() {
         }
       }))
 
-      await track(ctx.tool.hook("execute.after", async (input: any) => {
+      await track(ctx.tool.hook("execute.after", async (input) => {
         try {
           const sid: string = input.sessionID ?? "_unknown_session"
           const err = await loop.after(input.tool, input.input, input.id, sid)
           if (err && input.status === "completed" && input.result) {
             // V2 execute.after cannot fail the call; the file is already
             // rolled back, so surface the validation error in the result.
-            const text = String(err)
-            if (typeof input.result.output === "string") {
-              input.result.output = `${input.result.output}\n\n${text}`
-            } else if (typeof input.result.content === "string") {
-              input.result.content = `${input.result.content}\n\n${text}`
-            } else if (Array.isArray(input.result.content)) {
-              input.result.content = [...input.result.content, { type: "text", text }]
+            // Result fields are readonly: replace the result object, which
+            // the host copies back after the hook.
+            const note = String(err)
+            const result = input.result
+            if (typeof result.output === "string") {
+              input.result = { ...result, output: `${result.output}\n\n${note}` }
+            } else if (typeof result.content === "string") {
+              input.result = { ...result, content: `${result.content}\n\n${note}` }
+            } else if (Array.isArray(result.content)) {
+              input.result = { ...result, content: [...result.content, { type: "text", text: note }] }
             } else {
-              input.result.content = text
+              input.result = { ...result, content: note }
             }
           }
-        } catch (e) {
-          if (e instanceof SisBlockError) throw e
-        }
+        } catch { /* best-effort: execute.after cannot reject a call in V2 */ }
       }))
 
-      await track(ctx.session.hook("experimental.idle", async (idle: any) => {
+      await track(ctx.session.hook("experimental.idle", async (idle) => {
         const sessionId: string | undefined = idle.sessionID
         if (!sessionId) return
         await loop.idle(sessionId)
       }))
 
-      await track(ctx.tool.transform((editor: any) => {
+      await track(ctx.tool.transform((editor) => {
         editor.add({
           name: "distill_skill",
           description:
@@ -103,7 +104,7 @@ export function createV2Plugin() {
             type: "object",
             properties: { context: { type: "string", description: "Optional: free-text hint about what technique to focus on, or which existing skill to update." } },
           },
-          async execute(args: any, toolCtx: any) {
+          async execute(args, toolCtx) {
             return { content: await loop.distillSkill(args, toolCtx?.sessionID) }
           },
         })
@@ -130,7 +131,7 @@ export function createV2Plugin() {
             type: "object",
             properties: { name: { type: "string", description: "Skill name to optimize. If empty, the agent should call `evolution_status` first to pick the top candidate." } },
           },
-          async execute(args: any) {
+          async execute(args) {
             return { content: loop.optimizeSkill(args) }
           },
         })
@@ -152,7 +153,7 @@ export function createV2Plugin() {
             "INTERNAL — call this after applying an optimized rewrite to a skill, so the plugin records the optimization timestamp. " +
             "Do not call directly; the optimize_skill procedure instructs when to use it.",
           input: { type: "object", properties: { name: { type: "string", description: "Skill name that was just optimized." } } },
-          async execute(args: any) {
+          async execute(args) {
             return { content: loop.markSkillOptimized(args) }
           },
         })

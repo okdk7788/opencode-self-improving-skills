@@ -96,10 +96,36 @@ test("v2 execute.after rolls back an invalid edit and appends the error to the r
   const beforeInput = { tool: "write", id: "call-2", sessionID: "s1", input: { path: file } }
   await toolHooks["execute.before"](beforeInput)
   fs.writeFileSync(file, `---\nname: demo\ndescription: ${"x".repeat(400)}\n---\nbody\n`)
-  const result: any = { output: "written" }
-  await toolHooks["execute.after"]({ ...beforeInput, status: "completed", result })
-  assert.match(String(result.output ?? result.content), /SKILL.md|description/)
+  // V2 result fields are readonly: the hook must replace the result object,
+  // which the host copies back, instead of writing into it.
+  const result = Object.freeze({ output: "written" })
+  const afterInput: any = { ...beforeInput, status: "completed", result }
+  await toolHooks["execute.after"](afterInput)
+  assert.notEqual(afterInput.result, result)
+  assert.equal(result.output, "written")
+  assert.match(String(afterInput.result.output ?? afterInput.result.content), /SKILL.md|description/)
   assert.equal(fs.readFileSync(file, "utf-8"), original)
+})
+
+test("v2 skill calls (input.id) are recorded and scored at idle", async () => {
+  const { ctx, sessionHooks, toolHooks } = makeCtx()
+  ctx.session.context = async () => [
+    { type: "assistant", content: [{ type: "tool", state: { status: "error", error: { message: "boom" } } }] },
+  ]
+  const { getSessionState, loadOutcomes } = await import("../shared.ts")
+  const dir = path.join(tmpHome, ".config/opencode/skills/v2-id-skill")
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, "SKILL.md"), "---\nname: v2-id-skill\ndescription: short\n---\nbody\n")
+  const plugin = createV2Plugin()
+  await plugin.setup(ctx)
+  const sid = "s-v2-skill-id"
+  await toolHooks["execute.after"]({
+    tool: "skill", id: "call-skill", sessionID: sid, input: { id: "v2-id-skill" },
+    status: "completed", result: { content: "loaded" },
+  })
+  assert.deepEqual(getSessionState(sid).skills_used, ["v2-id-skill"])
+  await sessionHooks["experimental.idle"]({ sessionID: sid, background: [] })
+  assert.equal(loadOutcomes().skills["v2-id-skill"]?.fail, 1)
 })
 
 test("normalizeTranscript handles V1 parts and V2 content/state shapes", async () => {
