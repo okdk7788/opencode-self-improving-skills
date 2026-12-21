@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- OpenCode V2 adapter (`index-v2.ts`, exported as `./v2` and `./server`) over a shared, SDK-independent loop (`shared.ts`); `index.ts` stays the V1 entrypoint. Contributed by HouMinXi.
+- The `patch` tool and `path` arguments are treated as edits, and V2 `skill` calls (`id`) are recorded as skill use.
+
+### Changed
+- Outcome scoring now catches tool errors reported in the tool state (`state.status === "error"`), which the V1 check never matched, and scans all parts of the last 30 messages instead of the last 30 parts. Expect more `fail` outcomes, and so more evolution candidates, on V1 too.
+- State files and backups are written with owner-only permissions.
+
 ## 0.2.0
 
 Ports the Claude Code original's 0.10 → 0.18.2 changes for the distillation loop (`claude-code-self-improving-skills`).

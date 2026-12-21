@@ -190,16 +190,34 @@ lives in `index-v2.ts` (exported as `./v2` and `./server`) and exposes the same 
 
 Storage, validation, similarity and evolution logic lives in `shared.ts`,
 which imports neither SDK; the V1 (`index.ts`) and V2 (`index-v2.ts`)
-entrypoints are thin adapters over it. To load it on OpenCode V2, point the
-plugin entry at the `./v2` export (or directly at `index-v2.ts`):
+entrypoints are thin adapters over it.
+
+### Loading on OpenCode V2
+
+OpenCode V2 scans `~/.config/opencode/plugins/` for directories as well as
+top-level files, and loads a directory through its `package.json` `./server`
+export, which points at `index-v2.ts`. With the repo cloned as in
+[Install](#install), V2 picks up the adapter by itself:
+
+```bash
+# V2 loads the cloned directory itself; the V1 shim is not a V2 plugin
+rm ~/.config/opencode/plugins/self-improving-skills.ts
+```
+
+To load it from somewhere else, list the cloned directory by absolute path:
 
 ```jsonc
 {
-  "plugins": ["self-improving-skills/v2"]
+  "plugins": ["/absolute/path/to/self-improving-skills"]
 }
 ```
 
-OpenCode V2 also resolves the `./server` export when loading by package name.
+Do not list it by a bare package name such as `"self-improving-skills"`:
+the package is not published on npm, and V2 installs bare names from npm.
+
+On V1, keep loading `index.ts` through the shim. V1 also reads the `./server`
+export, so pointing a V1 `plugin` entry at the directory itself would load the
+V2 adapter, which V1 cannot run.
 
 The V1 entrypoint keeps its original hook behaviour and export shape.
 
