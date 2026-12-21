@@ -48,7 +48,7 @@ test("v2 adapter registers context/step/tool/idle hooks plus custom tools", asyn
   await dispose()
 })
 
-test("v2 execute.before blocks invalid skill content and rolls back after write", async () => {
+test("v2 execute.before blocks invalid skill content", async () => {
   const { ctx, toolHooks } = makeCtx()
   const plugin = createV2Plugin()
   await plugin.setup(ctx)
@@ -81,4 +81,22 @@ test("v2 idle records failure outcomes from V2 tool state", async () => {
   assert.equal(o?.fail, 1)
   assert.equal(o?.ok ?? 0, 0)
   assert.equal(getSessionState(sid).outcome_recorded, true)
+})
+
+test("v2 execute.after rolls back an invalid edit and appends the error to the result", async () => {
+  const { ctx, toolHooks } = makeCtx()
+  const plugin = createV2Plugin()
+  await plugin.setup(ctx)
+  const dir = path.join(tmpHome, ".config/opencode/skills/demo")
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, "SKILL.md")
+  const original = "---\nname: demo\ndescription: short\n---\nbody\n"
+  fs.writeFileSync(file, original)
+  const beforeInput = { tool: "write", id: "call-2", sessionID: "s1", input: { path: file } }
+  await toolHooks["execute.before"](beforeInput)
+  fs.writeFileSync(file, `---\nname: demo\ndescription: ${"x".repeat(400)}\n---\nbody\n`)
+  const result: any = { output: "written" }
+  await toolHooks["execute.after"]({ ...beforeInput, status: "completed", result })
+  assert.match(String(result.output ?? result.content), /SKILL.md|description/)
+  assert.equal(fs.readFileSync(file, "utf-8"), original)
 })

@@ -9,7 +9,6 @@ import * as path from "path"
 import * as os from "os"
 import * as fs from "fs"
 import {
-  PROVENANCE_KEY,
   BUNDLED_SKILLS,
   SisBlockError,
   isSkillPath,
@@ -60,7 +59,7 @@ export const DEBUG = process.env.SIS_DEBUG === "1"
 
 // OpenCode's native patch tool is named `apply_patch`; keep it in the edit
 // counter so the distillation threshold works for real OpenCode sessions.
-export const EDIT_TOOLS = new Set(["write", "edit", "apply_patch"])
+export const EDIT_TOOLS = new Set(["write", "edit", "apply_patch", "patch"])
 
 export function envInt(name: string, def: number): number {
   const v = process.env[name]
@@ -659,7 +658,7 @@ export function createLoop(deps: LoopDeps) {
   function editTargets(tool: string, args: any): { path: string; op: string; content?: string }[] {
     if (!args) return []
     let list: { path: string; op: string; content?: string }[] = []
-    if (tool === "apply_patch") {
+    if (tool === "apply_patch" || tool === "patch") {
       list = parsePatchTargets(String(args.patchText ?? args.patch ?? ""), baseDir)
     } else {
       const fp = args.filePath ?? args.file_path ?? args.path
@@ -853,6 +852,10 @@ export function createLoop(deps: LoopDeps) {
     }
   }
 
+  function endSession(sessionId: string): void {
+    delete counters[sessionId]
+  }
+
   async function idle(sessionId: string): Promise<void> {
     delete counters[sessionId]
     try {
@@ -1011,7 +1014,7 @@ export function createLoop(deps: LoopDeps) {
   }
 
   return {
-    advisory, takeNudge, before, after, idle,
+    advisory, takeNudge, before, after, idle, endSession,
     distillSkill, curatorStatus, optimizeSkill, evolutionStatus, markSkillOptimized,
   }
 }

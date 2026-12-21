@@ -183,9 +183,9 @@ OpenCode V2 replaced the V1 plugin hooks (`experimental.chat.*.transform`,
 `tool.execute.*`, `event`) with `setup(ctx)` and domain hooks. The V2 adapter
 lives in `index-v2.ts` and exposes the same loop through:
 
-- `session.hook("experimental.step")` for the advisory and nudge messages
-- `tool.hook("execute.before" / "execute.after")` for backup, validation and telemetry
-- `session.hook("experimental.idle")` for outcome recording
+- `session.hook("context")` for the advisory system part and `session.hook("experimental.step")` for nudge messages
+- `tool.hook("execute.before" / "execute.after")` for backup, validation and telemetry (write/edit/apply_patch/patch tool names and both `filePath`/`path` argument styles are accepted)
+- `session.hook("experimental.idle")` for outcome recording (V2 does not emit idle after interruption, failure or manual compaction, so those sessions are not scored)
 - `tool.transform` for the five custom tools
 
 Storage, validation, similarity and evolution logic lives in `shared.ts`,

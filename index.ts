@@ -11,18 +11,7 @@ import { tool } from "@opencode-ai/plugin"
 import {
   SisBlockError,
 } from "./core.ts"
-import {
-  SKILLS_DIR,
-  ARCHIVE_DIR,
-  BACKUP_DIR,
-  DESC_CAP_NEW,
-  BODY_CAP_NEW,
-  MAX_LEARNED,
-  DISTILL_PROCEDURE,
-  GEPA_PROCEDURE,
-  ensureDirs,
-  createLoop,
-} from "./shared.ts"
+import { ensureDirs, createLoop } from "./shared.ts"
 
 function resolveSessionId(inp: any): string {
   // opencode 1.17+ sometimes passes undefined/truncated sessionID in tool
@@ -140,9 +129,10 @@ export const SelfImprovingSkills: Plugin = async ({ client, directory }) => {
     event: async ({ event }) => {
       const sessionId = resolveEventSessionId(event)
       const eventType = event.type as string
-      if (eventType === "session.end") return
-      if (eventType !== "session.idle") return
+      if (eventType !== "session.idle" && eventType !== "session.end") return
       if (!sessionId) return
+      loop.endSession(sessionId)
+      if (eventType === "session.end") return
       await loop.idle(sessionId)
     },
 

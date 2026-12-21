@@ -14,12 +14,7 @@
 
 import { Plugin } from "@opencode/plugin"
 import { SisBlockError } from "./core.ts"
-import {
-  ensureDirs,
-  createLoop,
-  DISTILL_PROCEDURE,
-  GEPA_PROCEDURE,
-} from "./shared.ts"
+import { ensureDirs, createLoop } from "./shared.ts"
 
 export function createV2Plugin() {
   return Plugin.define({
