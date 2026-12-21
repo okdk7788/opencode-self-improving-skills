@@ -5,9 +5,11 @@
 ### Added
 - OpenCode V2 adapter (`index-v2.ts`, exported as `./v2` and `./server`) over a shared, SDK-independent loop (`shared.ts`); `index.ts` stays the V1 entrypoint. Contributed by HouMinXi.
 - The `patch` tool and `path` arguments are treated as edits, and V2 `skill` calls (`id`) are recorded as skill use.
+- On V2 the five plugin tools are registered as direct tools (`codemode: false`), as on V1, instead of only inside Code Mode.
 
 ### Changed
 - Outcome scoring now catches tool errors reported in the tool state (`state.status === "error"`), which the V1 check never matched, and scans all parts of the last 30 messages instead of the last 30 parts. Expect more `fail` outcomes, and so more evolution candidates, on V1 too.
+- Errors the plugin raises itself (a refused or rolled-back SKILL.md) no longer count as a failure of the skill in use.
 - State files and backups are written with owner-only permissions.
 
 ## 0.2.0

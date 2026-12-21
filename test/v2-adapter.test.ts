@@ -40,8 +40,11 @@ test("v2 adapter registers context/step/tool/idle hooks plus custom tools", asyn
   assert.ok(toolHooks["execute.after"])
 
   const added: string[] = []
-  getTransform()!({ add: (t: any) => added.push(t.name) })
+  const options: any[] = []
+  getTransform()!({ add: (t: any) => { added.push(t.name); options.push(t.options) } })
   assert.deepEqual(added.sort(), ["curator_status", "distill_skill", "evolution_status", "mark_skill_optimized", "optimize_skill"])
+  // Registered as direct tools, not only inside V2 Code Mode.
+  assert.ok(options.every((o) => o?.codemode === false))
 
   const req = { sessionID: "s1", system: [] as any[] }
   await sessionHooks["context"](req)
@@ -200,4 +203,18 @@ test("distill_skill and mark_skill_optimized return usable results", async () =>
   const marked = JSON.parse((await tools.mark_skill_optimized.execute({ name: "demo" }, { sessionID: "s1" })).content)
   assert.equal(marked.ok, true)
   assert.equal(marked.skill, "demo")
+})
+
+test("normalizeTranscript ignores errors the plugin raised itself", async () => {
+  const { normalizeTranscript } = await import("../shared.ts")
+  const own = "[self-improving-skills] SKILL.md가 규칙에 맞지 않아 쓰지 않았습니다: description too long"
+  assert.equal(normalizeTranscript([{ parts: [{ type: "tool", state: { status: "error", error: own } }] }]).failureSignal, null)
+  assert.equal(normalizeTranscript([{ type: "assistant", content: [{ type: "tool", state: { status: "error", error: { message: own } } }] }]).failureSignal, null)
+  assert.equal(normalizeTranscript([{ parts: [{ type: "tool", error: own }] }]).failureSignal, null)
+  // A real tool error after the plugin's own one still counts.
+  const mixed = normalizeTranscript([{ parts: [
+    { type: "tool", state: { status: "error", error: own } },
+    { type: "tool", state: { status: "error", error: "File not found: /x" } },
+  ] }])
+  assert.equal(mixed.failureSignal, "tool_error: File not found: /x")
 })

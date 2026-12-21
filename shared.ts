@@ -595,6 +595,11 @@ export type NormalizedTranscript = { texts: string[]; failureSignal: string | nu
 
 /** Accepts both V1 `{ parts: [...] }` messages and V2 flat messages with
  * `content` arrays and `state.status` tool states. */
+/** Errors this plugin raised itself (a refused or rolled-back SKILL.md) are
+ * the plugin doing its job, not a sign that the skill in use failed. */
+export const PLUGIN_ERROR_MARK = "[self-improving-skills]"
+const isOwnError = (msg: unknown): boolean => String(msg ?? "").includes(PLUGIN_ERROR_MARK)
+
 export function normalizeTranscript(messages: any[]): NormalizedTranscript {
   const texts: string[] = []
   let failureSignal: string | null = null
@@ -606,14 +611,14 @@ export function normalizeTranscript(messages: any[]): NormalizedTranscript {
     }
     const state = p.state
     if (state && typeof state === "object") {
-      if (state.status === "error") {
+      if (state.status === "error" && !isOwnError(state.error?.message ?? state.error)) {
         const msg = state.error?.message ?? state.error
         failureSignal = failureSignal ?? (msg ? `tool_error: ${String(msg).slice(0, 200)}` : "tool_state_error")
       }
     }
     if (p.type === "tool") {
       const err = p.error || p?.metadata?.error
-      if (err && !failureSignal) failureSignal = `tool_error: ${String(err).slice(0, 200)}`
+      if (err && !failureSignal && !isOwnError(err)) failureSignal = `tool_error: ${String(err).slice(0, 200)}`
       if (p.state === "error" && !failureSignal) failureSignal = "tool_state_error"
     }
   }
