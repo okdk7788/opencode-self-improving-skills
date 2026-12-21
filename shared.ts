@@ -87,7 +87,8 @@ export const CURATE_INTERVAL_DAYS = envInt("SIS_CURATE_INTERVAL_DAYS", 7)
 
 export function ensureDirs(): void {
   for (const d of [STATE_DIR, BACKUP_DIR]) {
-    try { fs.mkdirSync(d, { recursive: true }) } catch { /* exists */ }
+    try { fs.mkdirSync(d, { recursive: true, mode: 0o700 }) } catch { /* exists */ }
+    try { fs.chmodSync(d, 0o700) } catch { /* best-effort */ }
   }
 }
 
@@ -110,7 +111,7 @@ export function writeJSONAtomic(file: string, data: unknown): void {
     // Use openSync + fsyncSync + closeSync so the tmp is durable before rename.
     // writeFileSync alone does not guarantee the data is on disk before rename
     // completes — a crash between write and rename can leave an empty file.
-    fd = fs.openSync(tmp, "w")
+    fd = fs.openSync(tmp, "w", 0o600)
     fs.writeFileSync(fd, JSON.stringify(data, null, 2), "utf-8")
     fs.fsyncSync(fd)
     fs.closeSync(fd)
@@ -414,7 +415,7 @@ export function backupSkill(filePath: string): string | null {
     try { fs.chmodSync(dest, 0o600) } catch { /* best-effort */ }
     const prefix = `${name}.`
     const all = fs.readdirSync(BACKUP_DIR)
-      .filter((f: string) => f.startsWith(prefix) && /^\d+Z?\.SKILL\.md$/.test(f.slice(prefix.length)))
+      .filter((f: string) => f.startsWith(prefix) && /^\d[\dTZ-]*\.SKILL\.md$/.test(f.slice(prefix.length)))
       .sort()
     while (all.length > 10) {
       const old = all.shift()

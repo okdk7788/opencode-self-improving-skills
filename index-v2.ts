@@ -104,7 +104,7 @@ export function createV2Plugin() {
             properties: { context: { type: "string", description: "Optional: free-text hint about what technique to focus on, or which existing skill to update." } },
           },
           async execute(args: any, toolCtx: any) {
-            return { output: await loop.distillSkill(args, toolCtx?.sessionID) }
+            return { content: await loop.distillSkill(args, toolCtx?.sessionID) }
           },
         })
 
@@ -116,7 +116,7 @@ export function createV2Plugin() {
             "Archiving is done by moving the skill folder to the archive folder after the user confirms.",
           input: { type: "object", properties: {} },
           async execute() {
-            return { output: loop.curatorStatus() }
+            return { content: loop.curatorStatus() }
           },
         })
 
@@ -131,7 +131,7 @@ export function createV2Plugin() {
             properties: { name: { type: "string", description: "Skill name to optimize. If empty, the agent should call `evolution_status` first to pick the top candidate." } },
           },
           async execute(args: any) {
-            return { output: loop.optimizeSkill(args) }
+            return { content: loop.optimizeSkill(args) }
           },
         })
 
@@ -142,7 +142,7 @@ export function createV2Plugin() {
             "Use this before optimize_skill to pick the right target, or to monitor skill health.",
           input: { type: "object", properties: {} },
           async execute() {
-            return { output: loop.evolutionStatus() }
+            return { content: loop.evolutionStatus() }
           },
         })
 
@@ -153,7 +153,7 @@ export function createV2Plugin() {
             "Do not call directly; the optimize_skill procedure instructs when to use it.",
           input: { type: "object", properties: { name: { type: "string", description: "Skill name that was just optimized." } } },
           async execute(args: any) {
-            return { output: loop.markSkillOptimized(args) }
+            return { content: loop.markSkillOptimized(args) }
           },
         })
       }))
