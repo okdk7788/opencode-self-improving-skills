@@ -72,6 +72,8 @@ export function createV2Plugin() {
               input.result.output = `${input.result.output}\n\n${text}`
             } else if (typeof input.result.content === "string") {
               input.result.content = `${input.result.content}\n\n${text}`
+            } else if (Array.isArray(input.result.content)) {
+              input.result.content = [...input.result.content, { type: "text", text }]
             } else {
               input.result.content = text
             }

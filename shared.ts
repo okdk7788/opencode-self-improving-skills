@@ -11,6 +11,7 @@ import * as fs from "fs"
 import {
   BUNDLED_SKILLS,
   SisBlockError,
+  PROVENANCE_KEY,
   isSkillPath,
   skillNameFromPath,
   parsePatchTargets,
@@ -1020,5 +1021,16 @@ export function createLoop(deps: LoopDeps) {
 }
 
 export function countLearnedSkills(): number {
-  return learnedSkillNames().size
+  let n = 0
+  try {
+    for (const entry of fs.readdirSync(SKILLS_DIR)) {
+      if (entry.startsWith(".") || entry.startsWith("_")) continue
+      const fp = path.join(SKILLS_DIR, entry, "SKILL.md")
+      try {
+        const head = fs.readFileSync(fp, "utf-8").slice(0, 2048)
+        if (head.includes(PROVENANCE_KEY)) n++
+      } catch { /* skip */ }
+    }
+  } catch { /* dir missing */ }
+  return n
 }

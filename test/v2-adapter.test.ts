@@ -100,3 +100,33 @@ test("v2 execute.after rolls back an invalid edit and appends the error to the r
   assert.match(String(result.output ?? result.content), /SKILL.md|description/)
   assert.equal(fs.readFileSync(file, "utf-8"), original)
 })
+
+test("normalizeTranscript handles V1 parts and V2 content/state shapes", async () => {
+  const { normalizeTranscript } = await import("../shared.ts")
+  const v1 = normalizeTranscript([{ parts: [{ type: "tool", error: "boom" }, { type: "text", text: "hello" }] }])
+  assert.equal(v1.failureSignal?.startsWith("tool_error"), true)
+  assert.deepEqual(v1.texts, ["hello"])
+  const v2 = normalizeTranscript([{ type: "assistant", content: [{ type: "tool", state: { status: "error", error: { message: "bad" } } }, { type: "text", text: "not that, use X" }] }])
+  assert.ok(v2.failureSignal)
+  assert.equal(v2.texts.length, 1)
+  assert.equal(normalizeTranscript([{ content: [{ type: "text", text: "fine" }] }]).failureSignal, null)
+})
+
+test("v2 custom tools return library state and dispose releases registrations", async () => {
+  const { ctx, sessionHooks, toolHooks, getTransform } = makeCtx()
+  let disposed = 0
+  const origHook = ctx.session.hook
+  ctx.session.hook = async (name: string, cb: Function) => { sessionHooks[name] = cb; return { dispose: async () => { disposed++ } } }
+  const plugin = createV2Plugin()
+  const dispose = await plugin.setup(ctx)
+  const tools: Record<string, any> = {}
+  getTransform()!({ add: (t: any) => { tools[t.name] = t } })
+  const cur = JSON.parse((await tools.curator_status.execute({}, { sessionID: "s1" })).output)
+  assert.equal(typeof cur.total_learned, "number")
+  const evo = JSON.parse((await tools.evolution_status.execute({}, { sessionID: "s1" })).output)
+  assert.equal(evo.total_skills, cur.total_learned)
+  const opt = JSON.parse((await tools.optimize_skill.execute({ name: "../etc" }, { sessionID: "s1" })).output)
+  assert.equal(opt.error, "invalid_skill_name")
+  await dispose()
+  assert.equal(disposed, 3)
+})

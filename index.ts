@@ -18,29 +18,35 @@ function resolveSessionId(inp: any): string {
   // hook payloads; resolve from multiple sources. Returns "_unknown_session"
   // (a stable string key) when nothing is available — never undefined, so
   // downstream map access can't produce a bogus "undefined" key.
-  const sid =
-    inp?.sessionID ??
-    inp?.sessionId ??
-    inp?.session_id ??
-    inp?.session?.id ??
-    inp?.session?.sessionID ??
-    inp?.info?.sessionID ??
-    inp?.message?.sessionID ??
-    inp?.input?.sessionID ??
-    inp?.args?.sessionID
-  return typeof sid === "string" && sid.length > 0 ? sid : "_unknown_session"
+  const direct = inp?.sessionID
+  if (typeof direct === "string" && direct.length >= 8) return direct
+  const metaSid = inp?.metadata?.sessionID
+  if (typeof metaSid === "string" && metaSid.length >= 8) return metaSid
+  const metaSession = inp?.metadata?.session
+  if (typeof metaSession === "string" && metaSession.length >= 8) return metaSession
+  const envSid =
+    process.env.OPOCODE_SESSION_ID ||
+    process.env.OPENCODE_SESSION_ID ||
+    process.env.SESSION_ID
+  if (typeof envSid === "string" && envSid.length >= 8) return envSid
+  return "_unknown_session"
 }
 
 function resolveEventSessionId(event: any): string | null {
-  const sid =
-    event?.properties?.sessionID ??
-    event?.properties?.session?.id ??
-    event?.properties?.session_id ??
-    event?.sessionID ??
-    event?.session?.id ??
-    event?.data?.sessionID ??
-    event?.data?.session?.id
-  return typeof sid === "string" && sid.length > 0 ? sid : null
+  const candidates = [
+    event?.properties?.sessionID,
+    event?.properties?.sessionId,
+    event?.properties?.session?.id,
+    event?.properties?.session,
+    event?.payload?.sessionID,
+    event?.payload?.sessionId,
+    event?.sessionID,
+    event?.sessionId,
+  ]
+  for (const c of candidates) {
+    if (typeof c === "string" && c.length >= 8) return c
+  }
+  return null
 }
 
 export const SelfImprovingSkills: Plugin = async ({ client, directory }) => {
