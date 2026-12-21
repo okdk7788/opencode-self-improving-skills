@@ -188,9 +188,10 @@ lives in `index-v2.ts` and exposes the same loop through:
 - `session.hook("experimental.idle")` for outcome recording
 - `tool.transform` for the five custom tools
 
-Storage, validation, similarity and evolution logic is shared with the V1
-entrypoint. To load it on OpenCode V2, point the plugin entry at the `./v2`
-export (or directly at `index-v2.ts`):
+Storage, validation, similarity and evolution logic lives in `shared.ts`,
+which imports neither SDK; the V1 (`index.ts`) and V2 (`index-v2.ts`)
+entrypoints are thin adapters over it. To load it on OpenCode V2, point the
+plugin entry at the `./v2` export (or directly at `index-v2.ts`):
 
 ```jsonc
 {
@@ -198,4 +199,4 @@ export (or directly at `index-v2.ts`):
 }
 ```
 
-V1 entrypoint (`index.ts`) is unchanged.
+The V1 entrypoint keeps its original hook behaviour and export shape.

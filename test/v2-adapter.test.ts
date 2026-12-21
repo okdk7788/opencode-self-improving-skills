@@ -1,12 +1,19 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { createV2Plugin } from "../index-v2.ts"
+import * as fs from "fs"
+import * as os from "os"
+import * as path from "path"
 
-test("v2 adapter registers step, tool and idle hooks plus custom tools", async () => {
+const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "sis-v2-test-"))
+process.env.HOME = tmpHome
+
+const { createV2Plugin } = await import("../index-v2.ts")
+
+function makeCtx() {
   const sessionHooks: Record<string, Function> = {}
   const toolHooks: Record<string, Function> = {}
   let transform: Function | null = null
-  const ctx = {
+  const ctx: any = {
     location: { directory: process.cwd() },
     session: {
       hook: async (name: string, cb: Function) => { sessionHooks[name] = cb; return { dispose: async () => {} } },
@@ -17,21 +24,61 @@ test("v2 adapter registers step, tool and idle hooks plus custom tools", async (
       transform: async (cb: Function) => { transform = cb; return { dispose: async () => {} } },
     },
   }
+  return { ctx, sessionHooks, toolHooks, getTransform: () => transform }
+}
+
+test("v2 adapter registers context/step/tool/idle hooks plus custom tools", async () => {
+  const { ctx, sessionHooks, toolHooks, getTransform } = makeCtx()
   const plugin = createV2Plugin()
-  const dispose = await plugin.setup(ctx as any)
+  const dispose = await plugin.setup(ctx)
   assert.equal(typeof dispose, "function")
+  assert.ok(sessionHooks["context"])
   assert.ok(sessionHooks["experimental.step"])
   assert.ok(sessionHooks["experimental.idle"])
   assert.ok(toolHooks["execute.before"])
   assert.ok(toolHooks["execute.after"])
-  assert.ok(transform)
 
   const added: string[] = []
-  transform!({ add: (t: any) => added.push(t.name) })
+  getTransform()!({ add: (t: any) => added.push(t.name) })
   assert.deepEqual(added.sort(), ["curator_status", "distill_skill", "evolution_status", "mark_skill_optimized", "optimize_skill"])
 
-  const step = { sessionID: "s1", first: true, messages: [] as any[] }
-  await sessionHooks["experimental.step"](step)
-  assert.ok(step.messages.some((m) => m.description === "self-improving-skills advisory"))
+  const req = { sessionID: "s1", system: [] as any[] }
+  await sessionHooks["context"](req)
+  assert.ok(req.system.some((p) => p.type === "text" && String(p.text).includes("self-improving-skills")))
   await dispose()
+})
+
+test("v2 execute.before blocks invalid skill content and rolls back after write", async () => {
+  const { ctx, toolHooks } = makeCtx()
+  const plugin = createV2Plugin()
+  await plugin.setup(ctx)
+  const badPath = path.join(tmpHome, ".config/opencode/skills/__bad/SKILL.md")
+  fs.mkdirSync(path.dirname(badPath), { recursive: true })
+  const input = {
+    tool: "write",
+    id: "call-1",
+    sessionID: "s1",
+    input: { filePath: badPath, content: `---\nname: __bad\ndescription: ${"x".repeat(400)}\n---\nbody` },
+  }
+  let blocked = false
+  try { await toolHooks["execute.before"](input) } catch (err: any) { blocked = /description|SKILL.md/.test(String(err?.message ?? err)) }
+  assert.equal(blocked, true)
+  assert.equal(fs.existsSync(badPath), false, "blocked content must not be written by the plugin")
+})
+
+test("v2 idle records failure outcomes from V2 tool state", async () => {
+  const { ctx, sessionHooks } = makeCtx()
+  ctx.session.context = async () => [
+    { type: "assistant", content: [{ type: "tool", state: { status: "error", error: { message: "boom" } } }] },
+  ]
+  const { getSessionState, updateSessionState, loadOutcomes } = await import("../shared.ts")
+  const sid = "s-fail"
+  updateSessionState(sid, { skills_used: ["demo-skill"], outcome_recorded: false })
+  const plugin = createV2Plugin()
+  await plugin.setup(ctx)
+  await sessionHooks["experimental.idle"]({ sessionID: sid, background: [] })
+  const o = loadOutcomes().skills["demo-skill"]
+  assert.equal(o?.fail, 1)
+  assert.equal(o?.ok ?? 0, 0)
+  assert.equal(getSessionState(sid).outcome_recorded, true)
 })
