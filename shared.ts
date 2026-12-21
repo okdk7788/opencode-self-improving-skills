@@ -806,9 +806,12 @@ export function createLoop(deps: LoopDeps) {
         }
       }
 
-      if (tool === "skill" && typeof args?.name === "string") {
+      // V1's skill tool takes `name`; V2's takes `id` (the skill's directory
+      // name, the same key learned skills are stored under).
+      const skillName = tool === "skill" ? (args?.name ?? args?.id) : undefined
+      if (typeof skillName === "string" && skillName) {
         const learned = learnedSkillNames()
-        const name = args.name
+        const name = skillName
         if (BUNDLED_SKILLS.has(name)) {
           setQuiet(sid)
           if (name === "skill-distiller") {
