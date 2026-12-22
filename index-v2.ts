@@ -129,15 +129,20 @@ export function createV2Plugin() {
           name: "report_skill_correction",
           description:
             "Record that the user's current message corrects the result of a skill used in the previous turn. " +
-            "Call it once, only when the message says that result was wrong or not what was asked (a missing value, the wrong target, the wrong format). " +
-            "Do not call it for a new instruction, a follow-up request, a question, approval to act on findings, or a bug report about someone else's code.",
+            "Call it once, before other work, when the user would not have sent the message had that result been right: they say so, or only state a symptom, a contradicting fact, or something missing, extra or in the wrong form. " +
+            "Do not call it for a next task, an addition, a plain question, approval, or trouble in something the previous turn neither made nor changed.",
           input: {
             type: "object",
             properties: {
+              about: {
+                type: "string",
+                enum: ["previous_result", "something_else"],
+                description: "What the user says is off. `previous_result`: what the previous turn delivered (its answer, the files it made or changed). `something_else`: trouble that was there before that turn, or in anything the user names apart from it (a job, service, vendor, colleague's or older code, another tool), even with the same symptom or a likely link.",
+              },
               quote: { type: "string", description: "The user's words, copied exactly from their current message." },
               skill: { type: "string", description: "Optional: only this skill. Default: every skill awaiting review." },
             },
-            required: ["quote"],
+            required: ["about", "quote"],
           },
           async execute(args, toolCtx) {
             return { content: await loop.reportCorrection(args, toolCtx?.sessionID) }

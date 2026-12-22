@@ -5,7 +5,7 @@
 ### Added
 - OpenCode V2 adapter (`index-v2.ts`, exported as `./v2` and `./server`) over a shared, SDK-independent loop (`shared.ts`); `index.ts` stays the V1 entrypoint. Contributed by HouMinXi.
 - The `patch` tool and `path` arguments are treated as edits, and V2 `skill` calls (`id`) are recorded as skill use.
-- `report_skill_correction` tool: after a skill's turn, the model can report the user's correction with a quote that the plugin checks against the user's message.
+- `report_skill_correction` tool: after a skill's turn, the model can report the user's correction with a quote that the plugin checks against the user's message. It asks whether the user would have sent the message had the result been right, so a bare symptom ("it returns an empty string") counts, and has the model name what the message is about, so trouble in another system does not.
 - On V2 the plugin tools are registered as direct tools (`codemode: false`), as on V1, instead of only inside Code Mode.
 
 ### Changed

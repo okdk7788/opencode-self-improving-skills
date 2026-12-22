@@ -391,9 +391,9 @@ const report = async (messages: any[], sid: string, args: any, fail = false) => 
     baseDir: tmpHome,
     readMessages: async () => { if (fail) throw new Error("unavailable"); return messages },
   })
-  return JSON.parse(await loop.reportCorrection(args, sid))
+  return JSON.parse(await loop.reportCorrection({ about: "previous_result", ...args }, sid))
 }
-const ADVISORY = /\[정정 확인\] 직전 턴에 'alpha'/
+const ADVISORY = /\[정정 확인 · correction check\] Your previous turn used the skill 'alpha'/
 
 /** A scored first turn with `alpha`, then a second user message. */
 async function reviewed(sid: string, text: string, ...first: any[]) {
@@ -439,6 +439,53 @@ test("a correction is refused unless the quote is in the current user message", 
   assert.equal((await report(h.state.messages, "c-nobody", { quote: "합계가" })).recorded, false)
   assert.equal(outcome(sid), "ok")
   assert.deepEqual(shared.getSessionState(sid).pending_review, ["alpha"])
+})
+
+test("the target of a correction must be named", async () => {
+  const sid = "c-about"
+  const h = await reviewed(sid, "the last row is missing")
+  for (const about of [undefined, "", "both"]) {
+    const refused = await report(h.state.messages, sid, { about, quote: "the last row is missing" })
+    assert.match(refused.reason, /`about` must be/)
+  }
+  assert.deepEqual(shared.getSessionState(sid).pending_review, ["alpha"])
+  assert.equal(outcome(sid), "ok")
+})
+
+test("trouble in something else is not recorded, even if the words look like a correction", async () => {
+  const text = "협력사 시스템 결과가 틀렸어요. 문의 메일 써 줘"
+  const finish = async (sid: string, answered: boolean) => {
+    const h = await reviewed(sid, text)
+    if (answered) {
+      const other = await report(h.state.messages, sid, { about: "something_else", quote: "협력사 시스템 결과가 틀렸어요" })
+      assert.equal(other.recorded, false)
+      assert.doesNotMatch(await h.advisory(), ADVISORY)
+    }
+    h.state.messages.push(assistant(say("draft")))
+    await h.idle(sid)
+    return outcome(sid)
+  }
+  assert.equal(await finish("c-other", true), "ok")
+  // Without the model's answer the text patterns still decide.
+  assert.equal(await finish("c-silent", false), "fail")
+})
+
+test("a correction is reported in the first step of the turn, not after a look around", async () => {
+  const sid = "c-late"
+  const h = await reviewed(sid, "the batch prints None")
+  const loop = shared.createLoop({ baseDir: tmpHome, readMessages: async () => h.state.messages })
+  const tryReport = async () =>
+    JSON.parse(await loop.reportCorrection({ about: "previous_result", quote: "the batch prints None" }, sid))
+  assert.match(loop.advisory(sid), ADVISORY)
+  await loop.after("read", {}, "1", sid)
+  loop.advisory(sid) // the next model call
+  assert.match((await tryReport()).reason, /Too late/)
+  assert.equal(outcome(sid), "ok")
+  // New input starts over; a call made alongside the report does not close it.
+  loop.forgetHints(sid)
+  loop.advisory(sid)
+  await loop.after("read", {}, "2", sid)
+  assert.equal((await tryReport()).recorded, true)
 })
 
 test("the correction check is gone two turns later", async () => {

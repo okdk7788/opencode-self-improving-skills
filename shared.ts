@@ -777,8 +777,13 @@ export function createLoop(deps: LoopDeps) {
   // Hints that are produced once, repeated on every call until the turn ends.
   const evolutionHints = new Map<string, { skill: string; text: string }>()
   const devlogHints = new Map<string, string>()
+  // A correction report judges the user's message, so it is taken only from the
+  // first model call of the turn: later the model reports what it found instead.
+  // "worked": a tool ran in the turn; "late": a model call followed.
+  const reviewStage = new Map<string, "worked" | "late">()
 
   function forgetHints(sessionId: string): void {
+    reviewStage.delete(sessionId)
     evolutionHints.delete(sessionId)
     devlogHints.delete(sessionId)
   }
@@ -892,12 +897,22 @@ export function createLoop(deps: LoopDeps) {
     if (sid) {
       const my = loadNudge().sessions[sid]
       const pending = my?.pending_review ?? []
+      // The text stays in later calls, to keep the prompt prefix cacheable.
+      if (reviewStage.has(sid)) reviewStage.set(sid, "late")
       if (pending.length > 0) {
+        const skills = pending.map((s) => `'${s}'`).join(", ")
         lines.push(
-          `[정정 확인] 직전 턴에 ${pending.map((s) => `'${s}'`).join(", ")} 스킬을 썼습니다. ` +
-          "사용자의 이번 메시지가 그 결과가 틀렸거나 요구와 다르다고 바로잡는 말이면(예: 빠진 값·잘못 고른 대상·형식이 다름을 지적), " +
-          "작업에 앞서 `report_skill_correction` 도구를 quote에 그 구절을 글자 그대로 넣어 한 번 부르세요. " +
-          "새 지시·추가 요청·질문·점검 결과대로 진행하라는 승인·남의 코드 오류 제보면 부르지 마세요."
+          `[정정 확인 · correction check] Your previous turn used the skill ${skills}. ` +
+          "Before you start on the user's new message, settle two questions from their words and that result alone. " +
+          "A cause you find later while investigating is not a correction by the user.\n" +
+          "1. What is the message about? Only what that turn delivered — its answer, the files it made or changed — counts. " +
+          "A failure they hit while using it counts too. Trouble that was there before that turn (\"since yesterday\", \"lately\"), or in something it neither made nor changed — a job, a service, a vendor, a colleague's or older code, another tool — does not, " +
+          "even when the symptom looks the same or you suspect a link.\n" +
+          "2. If it is about that result: would the user have sent it had the result been exactly right? " +
+          "People often just state what they see and never say \"wrong\": a symptom (\"the header shows up twice\", \"합계가 두 배로 나와\"), " +
+          "a fact the result contradicts, something missing, extra or in the wrong form, or a question that points at such a flaw.\n" +
+          "If they would not have, it is a correction: call `report_skill_correction` once, first, with their words copied exactly into `quote`, then do the work. " +
+          "Otherwise — a next task, an addition, a new preference, a plain question, approval, thanks — do not call it."
         )
       }
       const kept = turn ? devlogHints.get(turn) : undefined
@@ -958,7 +973,10 @@ export function createLoop(deps: LoopDeps) {
     try {
       debugLog({ hook: "tool.execute.after", tool, sessionID: sid })
       // The correction check must not push a session towards a nudge.
-      if (tool !== "report_skill_correction") bumpCounters(sid, tool)
+      if (tool !== "report_skill_correction") {
+        bumpCounters(sid, tool)
+        if (!reviewStage.has(sid)) reviewStage.set(sid, "worked")
+      }
       const c = counters[sid]
       if (c) updateSessionState(sid, { tool_calls: c.tool_calls, file_edits: c.file_edits })
 
@@ -1039,8 +1057,18 @@ export function createLoop(deps: LoopDeps) {
       const pendingNow = (): string[] => loadNudge().sessions[sid]?.pending_review ?? []
       const pending = pendingNow()
       if (pending.length === 0) return refuse("No skill from the previous turn is awaiting review.")
+      if (reviewStage.get(sid) === "late") return refuse("Too late in this turn: a correction is reported before other work. Carry on.")
       const skill = typeof args?.skill === "string" ? args.skill.trim() : ""
       if (skill && !pending.includes(skill)) return refuse("That skill is not awaiting review.", { candidates: pending })
+      if (args?.about !== "previous_result" && args?.about !== "something_else") {
+        return refuse("`about` must be \"previous_result\" or \"something_else\".")
+      }
+      if (args.about === "something_else") {
+        // The model has judged the message: close the review, so that the text
+        // patterns at idle do not overrule it.
+        updateSessionState(sid, { pending_review: pending.filter((s) => skill && s !== skill) })
+        return refuse("Only a correction of the previous turn's own result is recorded. Carry on with the user's request.")
+      }
       const quote = stripQuotes(collapseSpace(typeof args?.quote === "string" ? args.quote : ""))
       if (quote.length < 2) return refuse("`quote` must hold at least 2 characters of the user's message.")
 

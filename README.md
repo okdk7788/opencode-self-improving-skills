@@ -113,7 +113,7 @@ The tool computes the candidates; **nothing is moved automatically**. A learned 
 - The similarity gate tokenizes English/digit words only. Two skills with Korean descriptions are not compared by description; only name overlap (hyphen-separated English tokens) catches them. Mixed or English descriptions work fully.
 - Relative paths in `apply_patch` headers are resolved against the plugin's working directory (`directory`); this has not been verified against every opencode version.
 - Recorded correction signals keep up to 160 characters of the user's message in `skill_outcomes.json`.
-- `report_skill_correction` depends on the model calling it. The quote check proves the words are the user's, not that they are a correction.
+- `report_skill_correction` depends on the model calling it. The model has to say whether the message is about the previous result (`about`); if it is not, or if the report comes after the first step of the turn, nothing is recorded. When the model does not call the tool, text patterns decide alone. The quote check proves the words are the user's, not that they are a correction.
 - Correction and shell-failure detection are heuristics. Generic requests such as "fix this" are not treated as corrections, a command rerun with different text is not recognised as the same one, and a next-turn correction is missed if the previously scored message is no longer visible (e.g. after compaction).
 - A nudge delivered through `context` is not stored in the conversation history.
 - The distiller/user distinction for patches rests on `origin: distilled` in the file, so a user patch made through the agent to a distilled skill is counted as the distiller's.
