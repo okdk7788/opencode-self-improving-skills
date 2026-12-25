@@ -7,6 +7,9 @@
 
 import * as path from "path"
 import * as os from "os"
+import { createRequire } from "node:module"
+import type { DatabaseSync } from "node:sqlite"
+import { createHash } from "node:crypto"
 import * as fs from "fs"
 import {
   BUNDLED_SKILLS,
@@ -17,7 +20,9 @@ import {
   parsePatchTargets,
   validateSkillText,
   hasProvenanceMarker,
-  gateNewSkill,
+  checkSkillChange,
+  inventoryChanged,
+  type GateResult,
   saveCandidate,
   rollbackSkill,
   applyBump,
@@ -40,7 +45,8 @@ import { factsFromText, learnedCount, relevantToText, type SkillFacts } from "./
 
 export const DESC_CAP_NEW = CORE_DESC_CAP_NEW
 export const BODY_CAP_NEW = CORE_BODY_CAP_NEW
-export type Pending = { path: string; op: string; existed: boolean | undefined; backup: string | null }
+export type Pending = { path: string; existed: boolean; backup: string | null }
+type Batch = { sid: string; targets: Pending[]; locks: DatabaseSync[]; gated: boolean }
 
 // ────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -429,24 +435,38 @@ export function updateSessionState(sessionId: string, patch: Partial<SessionStat
 // Backup / validate SKILL.md edits
 // ────────────────────────────────────────────────────────────────────────────
 
-export function backupSkill(filePath: string): string | null {
+function copyBackup(filePath: string): string | null {
   try {
     if (!fs.existsSync(filePath)) return null
     const name = skillNameFromPath(filePath) || "unknown"
-    const stamp = new Date().toISOString().replace(/[:.]/g, "")
-    const dest = path.join(BACKUP_DIR, `${name}.${stamp}.SKILL.md`)
-    fs.copyFileSync(filePath, dest)
-    try { fs.chmodSync(dest, 0o600) } catch { /* best-effort */ }
-    const prefix = `${name}.`
-    const all = fs.readdirSync(BACKUP_DIR)
-      .filter((f: string) => f.startsWith(prefix) && /^\d[\dTZ-]*\.SKILL\.md$/.test(f.slice(prefix.length)))
-      .sort()
-    while (all.length > 10) {
-      const old = all.shift()
-      if (old) try { fs.unlinkSync(path.join(BACKUP_DIR, old)) } catch { /* noop */ }
+    let ms = Date.now()
+    let dest: string
+    // Sequential edits can share a millisecond even under the per-file lock.
+    for (;;) {
+      const stamp = new Date(ms++).toISOString().replace(/[:.]/g, "")
+      dest = path.join(BACKUP_DIR, `${name}.${stamp}.SKILL.md`)
+      try { fs.copyFileSync(filePath, dest, fs.constants.COPYFILE_EXCL); break }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error }
     }
+    try { fs.chmodSync(dest, 0o600) } catch { /* best-effort */ }
     return dest
-  } catch { /* best-effort */ return null }
+  } catch { return null }
+}
+
+function rotateBackups(filePath: string, keep: string): void {
+  const prefix = `${skillNameFromPath(filePath) || "unknown"}.`
+  try {
+    const older = fs.readdirSync(BACKUP_DIR)
+      .filter(f => f !== path.basename(keep) && f.startsWith(prefix) && /^\d[\dTZ-]*\.SKILL\.md$/.test(f.slice(prefix.length)))
+      .sort()
+    for (const old of older.slice(0, -9)) fs.unlinkSync(path.join(BACKUP_DIR, old))
+  } catch { /* retention is best effort; never discard the current backup */ }
+}
+
+export function backupSkill(filePath: string): string | null {
+  const backup = copyBackup(filePath)
+  if (backup) rotateBackups(filePath, backup)
+  return backup
 }
 
 export function readText(file: string): string | null {
@@ -460,47 +480,56 @@ export function inventory(): SkillFacts[] {
   try {
     for (const entry of fs.readdirSync(SKILLS_DIR)) {
       if (entry.startsWith(".")) continue
-      const text = readText(path.join(SKILLS_DIR, entry, "SKILL.md"))
-      if (text === null) continue
+      const skillDir = path.join(SKILLS_DIR, entry)
+      let stat: fs.Stats
+      try { stat = fs.statSync(skillDir) }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
+        throw error
+      }
+      if (!stat.isDirectory()) continue
+      let text: string
+      try { text = fs.readFileSync(path.join(skillDir, "SKILL.md"), "utf-8") }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
+        throw error
+      }
       const rec = usage[entry] as UsageRecord | undefined
       out.push(factsFromText(entry, text, hasProvenanceMarker(text), rec?.use_count ?? 0, !!rec?.pinned))
     }
-  } catch { /* dir missing */ }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return out
+    throw error
+  }
   return out
 }
 
-/**
- * Checks for content about to be written to `file` (before-hook for write /
- * apply_patch Add / edit-create). Throws SisBlockError; nothing is written yet.
- */
-export function precheckContent(file: string, content: string): void {
+function gateMessage(gate: GateResult, name: string): string {
+  return gate.kind === "duplicate"
+    ? `[duplicate] '${name}' resembles '${gate.of}' (${gate.reason}: ${gate.score}). Review the existing skill before retrying the patch.`
+    : `[cap] '${name}' would exceed the learned skill limit (${gate.count}/${gate.max}).`
+}
+
+export function precheckContent(file: string, content: string, additional: SkillFacts[] = [], expectNew?: boolean): SkillFacts | null {
   const existed = fs.existsSync(file)
+  if (expectNew !== undefined && existed === expectNew) throw new SisBlockError("Skill edit raced with another creator; retry the edit", "race")
   const name = skillNameFromPath(file) ?? "unknown"
-  const prev = existed ? readText(file) : null
+  const prev = existed ? fs.readFileSync(file, "utf8") : null
   const v = validateSkillText(content, { isNew: !existed, previousText: prev })
   if (!v.ok) {
     throw new SisBlockError(
       `[self-improving-skills] SKILL.md가 규칙에 맞지 않아 쓰지 않았습니다: ${v.error}. ` +
-      `고쳐서 다시 쓰세요 (새 스킬: description ${DESC_CAP_NEW}자·본문 ${BODY_CAP_NEW}자 이하, 긴 내용은 references/ 로).`
+      `고쳐서 다시 쓰세요 (새 스킬: description ${DESC_CAP_NEW}자·본문 ${BODY_CAP_NEW}자 이하, 긴 내용은 references/ 로).`,
+      "validation",
     )
   }
-  if (existed) return
-  const gate = gateNewSkill(name, content, inventory(), MAX_LEARNED)
-  if (!gate) return
-  let kept = ""
-  try { kept = saveCandidate(CANDIDATES_DIR, name, content) } catch { /* keep going */ }
-  const keptNote = kept ? ` 작성하려던 내용은 ${kept} 에 보관했습니다.` : ""
-  if (gate.kind === "duplicate") {
-    throw new SisBlockError(
-      `[self-improving-skills] 비슷한 기존 스킬 '${gate.of}' 가 있어 새 스킬 '${name}' 을 만들지 않았습니다 ` +
-      `(${gate.reason} 유사도 ${gate.score}). 그 스킬(${path.join(SKILLS_DIR, gate.of, "SKILL.md")})을 patch 하세요. ` +
-      `이름을 바꿔 다시 만들지 마세요.${keptNote}`
-    )
+  const gate = checkSkillChange(name, content, prev, () => [...inventory(), ...additional], MAX_LEARNED)
+  if (gate) {
+    let note = ""
+    try { note = ` Proposed content saved at ${saveCandidate(CANDIDATES_DIR, name, content)}.` } catch { /* best effort */ }
+    throw new SisBlockError(gateMessage(gate, name) + note, gate.kind)
   }
-  throw new SisBlockError(
-    `[self-improving-skills] 학습 스킬이 이미 ${gate.count}개로 상한(${gate.max})에 닿아 새 스킬 '${name}' 을 만들지 않았습니다. ` +
-    `기존 스킬을 patch 하거나 사용자에게 후보로 알리세요.${keptNote}`
-  )
+  return existed ? null : factsFromText(name, content, hasProvenanceMarker(content))
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -767,13 +796,52 @@ export type LoopDeps = {
   baseDir: string
   readMessages: SessionReader
   log?: LoopLogger
+  exists?: (file: string) => boolean
 }
 
 export function createLoop(deps: LoopDeps) {
   const baseDir = deps.baseDir || process.cwd()
   const log: LoopLogger = deps.log ?? (() => {})
   const counters: Record<string, { tool_calls: number; file_edits: number }> = {}
-  const pendingThisCall: Record<string, Pending[]> = {}
+  const exists = deps.exists ?? fs.existsSync
+  const pendingThisCall = new Map<string, Batch>()
+
+  function reserve(batch: Batch, filename: string) {
+    let sqlite: typeof import("node:sqlite")
+    try { sqlite = createRequire(import.meta.url)("node:sqlite") }
+    catch { throw new SisBlockError("Managed edits require node:sqlite", "unavailable") }
+    const db = new sqlite.DatabaseSync(path.join(STATE_DIR, filename))
+    batch.locks.push(db)
+    try { db.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE") }
+    catch (error) {
+      if ((error as { errcode?: number }).errcode === 5) throw new SisBlockError("Skill edit busy; retry later", "busy")
+      throw error
+    }
+  }
+
+  function release(batch: Batch) {
+    // Closing rolls back the empty transactions in reverse acquisition order.
+    for (const lock of batch.locks.reverse()) {
+      try { lock.close() } catch { report("Could not release skill edit lock") }
+    }
+  }
+
+  function report(message: string) {
+    try { log("error", message) } catch { /* diagnostics must not interrupt recovery */ }
+  }
+
+  function clearPending(sid?: string) {
+    for (const [key, edit] of pendingThisCall) {
+      if (sid !== undefined && edit.sid !== sid) continue
+      pendingThisCall.delete(key)
+      const errors: string[] = []
+      try {
+        verifyBatch(edit, "unknown", errors)
+        if (errors.length) report(errors.join("\n"))
+      } finally { release(edit) }
+    }
+  }
+
   // Hints that are produced once, repeated on every call until the turn ends.
   const evolutionHints = new Map<string, { skill: string; text: string }>()
   const devlogHints = new Map<string, string>()
@@ -814,7 +882,13 @@ export function createLoop(deps: LoopDeps) {
     if (!args) return []
     let list: { path: string; op: string; content?: string }[] = []
     if (tool === "apply_patch" || tool === "patch") {
-      list = parsePatchTargets(String(args.patchText ?? args.patch ?? ""), baseDir)
+      const patch = String(args.patchText ?? args.patch ?? "")
+      list = parsePatchTargets(patch, baseDir)
+      // Move headers follow the update naming their source. Only that pair
+      // belongs to the move, not every managed update in this patch.
+      for (const [i, item] of list.entries()) {
+        if (item.op === "move_to" && i > 0 && list[i - 1].op === "update") list[i - 1].op = "delete"
+      }
     } else {
       const fp = args.filePath ?? args.file_path ?? args.path
       if (typeof fp !== "string" || !fp) return []
@@ -827,7 +901,7 @@ export function createLoop(deps: LoopDeps) {
       }
     }
     return list.filter((t) => {
-      if (!isSkillPath(t.path)) return false
+      if (!isSkillPath(t.path) || path.basename(t.path) !== "SKILL.md") return false
       const resolved = path.resolve(t.path)
       return resolved.startsWith(SKILLS_DIR + path.sep)
     })
@@ -837,30 +911,79 @@ export function createLoop(deps: LoopDeps) {
     updateSessionState(sid, { last_activity_quiet: true })
   }
 
-  async function validateAfter(p: Pending): Promise<string | null> {
-    if (!fs.existsSync(p.path)) return null
-    const text = readText(p.path)
-    const name = skillNameFromPath(p.path)
-    const prev = p.backup ? readText(p.backup) : null
-    const v = text === null ? { ok: false, error: "unreadable" } : validateSkillText(text, { isNew: p.existed === false, previousText: prev })
-    if (!v.ok) {
-      const outcome = rollbackSkill(p.path, p.backup, p.existed, CANDIDATES_DIR, BACKUP_DIR)
-      log("error", `Rollback (${outcome}) for ${name ?? "skill"}: ${v.error}`)
-      const where = outcome === "moved-to-candidates"
-        ? `The new file was moved to ${CANDIDATES_DIR} (nothing deleted, no older skill restored). `
-        : ""
-      return (
-        `[self-improving-skills] SKILL.md validation failed for ${name ?? p.path} (${v.error}). ` +
-        `Rollback outcome: ${outcome}. ${where}` +
-        `Fix the content (new skill: description <=${DESC_CAP_NEW} chars, body <=${BODY_CAP_NEW} chars — move detail to references/) and try again.`
-      )
+  function checkTarget(file: string): void {
+    if (path.dirname(path.dirname(file)) !== SKILLS_DIR) {
+      throw new SisBlockError("Only skills/<name>/SKILL.md supports managed edits")
     }
-    if (text !== null && name) {
-      const distilled = /origin\s*:\s*distilled/.test(text.slice(0, 2048))
-      bumpUsage(name, "patch", { distilled })
+    for (let p = file; p !== path.dirname(SKILLS_DIR); p = path.dirname(p)) {
+      let stat: fs.Stats | undefined
+      try { stat = fs.lstatSync(p, { throwIfNoEntry: false }) }
+      catch { throw new SisBlockError("Cannot verify managed skill path") }
+      if (stat?.isSymbolicLink() || (p === file && stat && (!stat.isFile() || stat.nlink !== 1))) {
+        throw new SisBlockError("Refusing to edit a linked or non-regular skill")
+      }
+    }
+  }
+
+  function verifyBatch(batch: Batch, status: "completed" | "failed" | "unknown", errors: string[]): boolean {
+    const changed: { target: Pending; name: string; text: string; previous: string | null }[] = []
+    for (const target of batch.targets) {
+      const name = skillNameFromPath(target.path)!
+      try {
+        checkTarget(target.path)
+        if (!fs.existsSync(target.path)) {
+          if (status === "completed" || target.existed) errors.push(`${name}: SKILL.md is missing after the edit. Inspect ${target.backup ?? target.path}.`)
+          continue
+        }
+        const previous = target.backup ? readText(target.backup) : null
+        if (target.existed && previous === null) {
+          errors.push(`${name}: backup unavailable. Rollback failed; file left in place for inspection.`)
+          continue
+        }
+        const text = fs.readFileSync(target.path, "utf8")
+        if (text === previous) continue
+        changed.push({ target, name, text, previous })
+        const validation = validateSkillText(text, { isNew: !target.existed, previousText: previous })
+        if (!validation.ok) errors.push(`SKILL.md validation failed for ${name} (${validation.error}).`)
+        if (!batch.gated && inventoryChanged(previous, text)) errors.push(`${name}: inventory changed without a reservation.`)
+      } catch (error) {
+        errors.push(`${name}: ${error instanceof SisBlockError ? error.message : "Could not verify SKILL.md after editing"}. Inspect the file.`)
+      }
+    }
+
+    // The disk snapshot already contains every sibling. Never commit a decision
+    // against one sibling's temporary description and then restore that sibling.
+    if (!errors.length) {
+      let snapshot: SkillFacts[] | undefined
+      try {
+        for (const { name, text, previous } of changed) {
+          const gate = checkSkillChange(name, text, previous, () => snapshot ??= inventory(), MAX_LEARNED)
+          if (gate) errors.push(gateMessage(gate, name))
+        }
+      } catch { errors.push("Could not verify skill similarity after edit.") }
+    }
+    if (status === "failed" && changed.length) errors.push("The tool did not complete the managed edit.")
+    if (errors.length) {
+      for (const { target, name, text, previous } of changed) {
+        let outcome = "left-in-place"
+        try {
+          checkTarget(target.path)
+          if (readText(target.path) === text && (!target.backup || readText(target.backup) === previous)) {
+            outcome = rollbackSkill(target.path, target.backup, target.existed, CANDIDATES_DIR, BACKUP_DIR)
+          }
+        } catch { /* unsafe or no longer the validated file */ }
+        const detail = outcome === "left-in-place" ? "Rollback failed; file left in place for inspection." : `Rollback outcome: ${outcome}.`
+        errors.push(`${name}: ${detail}`)
+        report(`${name}: ${detail}`)
+      }
+      return false
+    }
+    if (status !== "completed" || !changed.length) return false
+    try {
+      for (const { name, text } of changed) bumpUsage(name, "patch", { distilled: /origin\s*:\s*distilled/.test(text.slice(0, 2048)) })
       forgetMissingUsage(learnedSkillNames())
-    }
-    return null
+    } catch { report("Could not persist edit statistics") }
+    return changed.some(({ text }) => hasProvenanceMarker(text))
   }
 
   function advisory(sid: string | null): string {
@@ -955,21 +1078,106 @@ export function createLoop(deps: LoopDeps) {
     return { sid: target.sid, text: buildNudgeText(target) }
   }
 
-  function before(tool: string, args: any, callID: string): void {
+  function before(tool: string, args: any, callID: string, sid = ""): void {
     debugLog({ hook: "tool.execute.before", tool })
     if (!EDIT_TOOLS.has(tool)) return
     const targets = editTargets(tool, args)
     if (targets.length === 0) return
+    if (!callID || !sid) throw new SisBlockError("Cannot verify skill edit without a session and call ID")
     for (const t of targets) {
-      if (t.content !== undefined) precheckContent(t.path, t.content)
+      if (t.op === "delete" || t.op === "move_to") throw new SisBlockError("Split managed skill removals and moves from edits")
+      checkTarget(t.path)
     }
-    pendingThisCall[callID] = targets.map((t) => {
-      const existed = fs.existsSync(t.path)
-      return { path: t.path, op: t.op, existed, backup: existed ? backupSkill(t.path) : null }
-    })
+    const key = JSON.stringify([sid, callID])
+    if (pendingThisCall.has(key)) throw new SisBlockError("Duplicate pending skill edit")
+    // Reserve each target before reading its old contents. All reservations are
+    // nonblocking; a failed attempt releases the entire set in reverse order.
+    const batch: Batch = { sid, targets: [], locks: [], gated: false }
+    try {
+      ensureDirs()
+      const files = new Map<string, { existed: boolean; content?: string }>()
+      for (const item of targets) {
+        const earlier = files.get(item.path)
+        if (earlier) {
+          if (earlier.content !== undefined || item.content !== undefined) {
+            throw new SisBlockError("Patch contains duplicate managed skill paths; split the edits", "duplicate_path")
+          }
+          continue
+        }
+        const existed = exists(item.path)
+        if (item.op === "add" && existed) throw new SisBlockError("Cannot add a managed skill over an existing file", "exists")
+        if (!existed && item.content === undefined) throw new SisBlockError("Cannot update a missing managed skill", "missing")
+        files.set(item.path, { existed, content: item.content })
+      }
+      const additions: SkillFacts[] = []
+      let addingLearned = false
+      for (const file of Array.from(files.keys()).sort()) {
+        const { existed, content } = files.get(file)!
+        reserve(batch, `edit-${createHash("sha256").update(file).digest("hex")}.sqlite`)
+        checkTarget(file)
+        if (exists(file) !== existed) throw new SisBlockError("Skill edit raced with another creator; retry the edit", "race")
+        const previous = existed ? fs.readFileSync(file, "utf8") : null
+        // Only a known full write with identical inventory fields can safely
+        // overlap a creation. A partial edit can change either field.
+        if (content === undefined || inventoryChanged(previous, content)) batch.gated = true
+        if (!existed && content !== undefined) {
+          if (hasProvenanceMarker(content)) addingLearned = true
+          else additions.push(factsFromText(skillNameFromPath(file)!, content, false))
+        }
+        batch.targets.push({ path: file, existed, backup: null })
+      }
+      if (addingLearned && batch.targets.some(target => target.existed)) {
+        throw new SisBlockError("Cannot combine a new learned skill with existing skill updates; split the edits", "mixed")
+      }
+      if (batch.gated) reserve(batch, "new-skill-gate.sqlite")
+      for (const target of batch.targets) {
+        const file = target.path
+        const { content } = files.get(file)!
+        checkTarget(file)
+        if (content !== undefined) {
+          const candidate = precheckContent(file, content, additions, !target.existed)
+          if (candidate?.provenance) additions.push(candidate)
+        }
+      }
+      // A rejected preflight should not rotate backups of earlier siblings.
+      for (const target of batch.targets) {
+        const file = target.path
+        checkTarget(file)
+        if (fs.existsSync(file) !== target.existed) throw new SisBlockError("Skill edit raced with another creator; retry the edit", "race")
+        if (target.existed) {
+          target.backup = copyBackup(file)
+          if (!target.backup) throw new SisBlockError("Cannot back up SKILL.md; edit refused")
+        }
+      }
+      for (const target of batch.targets) {
+        if (target.backup) rotateBackups(target.path, target.backup)
+      }
+      pendingThisCall.set(key, batch)
+    } catch (err) {
+      for (const { backup } of batch.targets) {
+        if (!backup) continue
+        try { fs.unlinkSync(backup) } catch { report(`Incomplete backup cleanup: ${backup}`) }
+      }
+      release(batch)
+      if (err instanceof SisBlockError) throw err
+      throw new SisBlockError("Cannot verify managed skill content or lock; edit refused", "unavailable")
+    }
   }
 
-  async function after(tool: string, args: any, callID: string, sid: string): Promise<string | null> {
+  async function after(tool: string, args: any, callID: string, sid: string, result: { failed?: boolean } = {}): Promise<string | null> {
+    const key = JSON.stringify([sid, callID])
+    const batch = EDIT_TOOLS.has(tool) ? pendingThisCall.get(key) : undefined
+    let anyLearnedOk = false
+    if (batch) {
+      pendingThisCall.delete(key)
+      const errors: string[] = []
+      try { anyLearnedOk = verifyBatch(batch, result.failed ? "failed" : "completed", errors) }
+      finally { release(batch) }
+      if (errors.length) return `${PLUGIN_ERROR_MARK} ${errors.join("\n")}`
+    } else if (EDIT_TOOLS.has(tool) && editTargets(tool, args).length) {
+      return `${PLUGIN_ERROR_MARK} Unverified SKILL.md edit: no matching before hook. Inspect the file before continuing.`
+    }
+    if (result.failed && EDIT_TOOLS.has(tool)) return null
     try {
       debugLog({ hook: "tool.execute.after", tool, sessionID: sid })
       // The correction check must not push a session towards a nudge.
@@ -1026,27 +1234,9 @@ export function createLoop(deps: LoopDeps) {
         updateSessionState(sid, { last_file_edit_ts: nowIso(), devlog_nudged_at: null })
       }
 
-      if (!EDIT_TOOLS.has(tool)) return null
-      const pend = pendingThisCall[callID]
-      const list: Pending[] = pend ?? editTargets(tool, args).map((t) => ({
-        path: t.path, op: t.op, existed: undefined, backup: null,
-      }))
-      let anyLearnedOk = false
-      const errors: string[] = []
-      for (const p of list) {
-        let err: string | null = null
-        try {
-          err = await validateAfter(p)
-          if (err) errors.push(err)
-        } catch { /* one target must not skip others */ }
-        const text = !err && fs.existsSync(p.path) ? readText(p.path) : null
-        if (text !== null && hasProvenanceMarker(text)) anyLearnedOk = true
-      }
       if (anyLearnedOk) updateSessionState(sid, { seg_start: resetSegment(getSessionState(sid)) })
-      return errors.length > 0 ? errors.join("\n") : null
-    } finally {
-      delete pendingThisCall[callID]
-    }
+    } catch { report("Could not persist tool statistics") }
+    return null
   }
 
   /** Records a correction the model saw, after checking the quote is the user's own words. */
@@ -1101,11 +1291,13 @@ export function createLoop(deps: LoopDeps) {
   }
 
   function endSession(sessionId: string): void {
+    clearPending(sessionId)
     forgetHints(sessionId)
     delete counters[sessionId]
   }
 
   async function idle(sessionId: string): Promise<void> {
+    clearPending(sessionId)
     forgetHints(sessionId)
     delete counters[sessionId]
     try {
@@ -1187,7 +1379,9 @@ export function createLoop(deps: LoopDeps) {
     const learned = learnedSkillNames()
     const existing = Array.from(learned).sort()
     const transcriptHint = `This session's transcript can be read via session_read/session_messages using sessionID ${sid ?? "(unknown)"}.`
-    const inv = inventory()
+    let inv: SkillFacts[] = []
+    let unavailable = false
+    try { inv = inventory() } catch { unavailable = true }
     let neighbours: unknown[] = []
     let neighboursNote: string | null = null
     try {
@@ -1207,7 +1401,8 @@ export function createLoop(deps: LoopDeps) {
       existing_count: existing.length,
       neighbours,
       ...(neighboursNote ? { neighbours_note: neighboursNote } : {}),
-      library: { learned: learnedCount(inv), max: MAX_LEARNED },
+      ...(unavailable ? { error: "inventory_unavailable", neighbours_note: "Check unreadable skill entries before retrying." } : {}),
+      library: { learned: unavailable ? null : learnedCount(inv), max: MAX_LEARNED },
       caps: { new_description_chars: DESC_CAP_NEW, new_body_chars: BODY_CAP_NEW },
       procedure: DISTILL_PROCEDURE,
       transcript_hint: transcriptHint,
@@ -1329,7 +1524,7 @@ export function createLoop(deps: LoopDeps) {
   }
 
   return {
-    advisory, takeNudge, before, after, idle, endSession, forgetHints, reportCorrection,
+    advisory, takeNudge, before, after, clearPending, idle, endSession, forgetHints, reportCorrection,
     distillSkill, curatorStatus, optimizeSkill, evolutionStatus, markSkillOptimized,
   }
 }

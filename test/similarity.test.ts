@@ -94,6 +94,10 @@ test("a folded `>-` description is joined into one line", () => {
   assert.equal(frontmatterDescription(text), "Use this when the first part continues here");
 });
 
+test("uniformly indented keys retain their description, not nested metadata", () => {
+  assert.equal(frontmatterDescription("---\n  name: sample\n  metadata:\n    description: nested\n  description: true value\n---\n"), "true value");
+});
+
 test("a literal `|` description keeps its line breaks", () => {
   const text =
     "---\nname: literal-test\ndescription: |\n  first line\n  second line\n" +

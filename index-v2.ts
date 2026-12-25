@@ -9,7 +9,7 @@
  * - Nudges go into `experimental.step` messages; hosts without that hook get
  *   them from the `context` hook instead.
  * - `execute.after` cannot reject a tool call in V2, so validation failures
- *   roll the file back and append the error to the tool result instead of
+ *   replace misleading success text with the recovery outcome instead of
  *   throwing.
  */
 
@@ -83,7 +83,7 @@ export function createV2Plugin() {
 
       await track(ctx.tool.hook("execute.before", (input) => {
         try {
-          loop.before(input.tool, input.input, input.id)
+          loop.before(input.tool, input.input, input.id, input.sessionID ?? "_unknown_session")
         } catch (e) {
           if (e instanceof SisBlockError) throw e
         }
@@ -92,25 +92,35 @@ export function createV2Plugin() {
       await track(ctx.tool.hook("execute.after", async (input) => {
         try {
           const sid: string = input.sessionID ?? "_unknown_session"
-          const err = await loop.after(input.tool, input.input, input.id, sid)
-          if (err && input.status === "completed" && input.result) {
-            // V2 execute.after cannot fail the call; the file is already
-            // rolled back, so surface the validation error in the result.
-            // Result fields are readonly: replace the result object, which
-            // the host copies back after the hook.
-            const note = String(err)
-            const result = input.result
-            if (typeof result.output === "string") {
-              input.result = { ...result, output: `${result.output}\n\n${note}` }
-            } else if (typeof result.content === "string") {
-              input.result = { ...result, content: `${result.content}\n\n${note}` }
-            } else if (Array.isArray(result.content)) {
-              input.result = { ...result, content: [...result.content, { type: "text", text: note }] }
-            } else {
-              input.result = { ...result, content: note }
-            }
+          const err = await loop.after(input.tool, input.input, input.id, sid, { failed: input.status !== "completed" })
+          if (!err) return
+          if (input.status !== "completed") {
+            const cause: unknown = input.error
+            const original = typeof cause === "string" ? cause : input.error?.message
+            const message = [original, err].filter(Boolean).join("\n")
+            if (cause && typeof cause === "object" && Reflect.set(cause, "message", message)) return
+            // A frozen Error has non-enumerable diagnostics. Copy its descriptors
+            // rather than losing stack, name or cause through a spread.
+            const replacement = cause && typeof cause === "object"
+              ? Object.create(Object.getPrototypeOf(cause), {
+                  ...Object.getOwnPropertyDescriptors(cause),
+                  ...(cause instanceof Error ? { stack: { value: cause.stack } } : {}),
+                  message: { value: message, enumerable: true },
+                })
+              : { message }
+            if (!Reflect.set(input, "error", replacement)) console.error(err)
+          } else {
+            // The model sees content, while programmatic callers can see output.
+            // Replace the success message in both channels, not just one.
+            const { output, content, ...rest } = input.result ?? {}
+            const attachments = Array.isArray(content) ? content.filter(part => part.type !== "text") : []
+            if (!Reflect.set(input, "result", {
+              ...rest,
+              ...(typeof output === "string" ? { output: err } : {}),
+              content: [{ type: "text", text: err }, ...attachments],
+            })) console.error(err)
           }
-        } catch { /* best-effort: execute.after cannot reject a call in V2 */ }
+        } catch { console.error("[self-improving-skills] Could not report the tool outcome; inspect any edited skills.") }
       }))
 
       await track(ctx.session.hook("experimental.idle", async (idle) => {
@@ -221,6 +231,7 @@ export function createV2Plugin() {
       }))
 
       return async () => {
+        loop.clearPending()
         for (const r of registrations.reverse()) {
           try { await r.dispose() } catch { /* best-effort */ }
         }

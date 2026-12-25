@@ -65,6 +65,7 @@ export const SelfImprovingSkills: Plugin = async ({ client, directory }) => {
   })
 
   return {
+    dispose: async () => loop.clearPending(),
     // ── Inject advisory context into every chat turn ──────────────────────
     "experimental.chat.system.transform": async (input, output) => {
       try {
@@ -114,7 +115,7 @@ export const SelfImprovingSkills: Plugin = async ({ client, directory }) => {
         // input — reading input.args silently yields undefined and skips the
         // backup entirely (2026-08-17 data-loss root cause).
         const args = output?.args ?? (input as any).args
-        loop.before(input.tool, args, input.callID)
+        loop.before(input.tool, args, input.callID, resolveSessionId(input))
       } catch (e) {
         if (e instanceof SisBlockError) throw e
       }
@@ -124,7 +125,11 @@ export const SelfImprovingSkills: Plugin = async ({ client, directory }) => {
     "tool.execute.after": async (input, _output) => {
       try {
         const sid = resolveSessionId(input)
-        const err = await loop.after(input.tool, input.args, input.callID, sid)
+        // V1 has no mandatory status field. Honor an explicit failure if supplied.
+        const status = (input as { status?: string }).status
+        const err = await loop.after(input.tool, input.args, input.callID, sid, {
+          failed: status === "error" || status === "failed",
+        })
         if (err) throw new SisBlockError(err)
       } catch (e) {
         if (e instanceof SisBlockError) throw e
