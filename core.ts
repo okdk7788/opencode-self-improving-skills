@@ -29,9 +29,11 @@ export const BUNDLED_SKILLS: ReadonlySet<string> = new Set(["skill-distiller", "
 
 /** Thrown on purpose to stop a tool call. Hooks rethrow it; anything else is swallowed. */
 export class SisBlockError extends Error {
-  constructor(message: string) {
-    super(message)
+  readonly code: string
+  constructor(message: string, code = "blocked") {
+    super(message.startsWith("[self-improving-skills]") ? message : `[self-improving-skills] ${message}`)
     this.name = "SisBlockError"
+    this.code = code
   }
 }
 
@@ -116,7 +118,8 @@ export function validateSkillText(
   if (!parts) return { ok: false, error: "Missing YAML frontmatter closing `---`" }
   const { fm, body } = parts
   if (!/^\s*name\s*:\s*\S+/m.test(fm)) return { ok: false, error: "Frontmatter missing `name:`" }
-  if (!/^\s*description\s*:\s*\S+/m.test(fm)) return { ok: false, error: "Frontmatter missing `description:`" }
+  const desc = frontmatterDescription(content)
+  if (!desc.trim()) return { ok: false, error: "Frontmatter missing `description:`" }
   const nameMatch = fm.match(/^\s*name\s*:\s*"?([^\s"]+)"?/m)
   if (nameMatch) {
     const n = nameMatch[1]
@@ -127,7 +130,6 @@ export function validateSkillText(
   if (bytes > FILE_BYTES_CAP) {
     return { ok: false, error: `SKILL.md too large (${(bytes / 1024).toFixed(1)}KB > ${FILE_BYTES_CAP / 1024}KB)` }
   }
-  const desc = frontmatterDescription(content)
   const descLen = charLen(desc)
   if (opts.isNew) {
     if (descLen > DESC_CAP_NEW) {
@@ -174,7 +176,27 @@ export function gateNewSkill(
   inventory: SkillFacts[],
   maxLearned: number,
 ): GateResult | null {
+  return checkSkillChange(name, text, null, () => inventory, maxLearned)
+}
+
+export function inventoryChanged(previous: string | null, text: string): boolean {
+  return previous === null || hasProvenanceMarker(previous) !== hasProvenanceMarker(text) ||
+    frontmatterDescription(previous) !== frontmatterDescription(text)
+}
+
+// Promotions consume a slot. Existing learned skills only need a duplicate
+// check when their description changes, even if the edit drops the marker.
+export function checkSkillChange(name: string, text: string, previous: string | null,
+  inventory: () => SkillFacts[], maxLearned: number): GateResult | null {
+  if (previous !== null && hasProvenanceMarker(previous)) {
+    if (frontmatterDescription(previous) === frontmatterDescription(text)) return null
+    return checkLibrary(name, text, inventory(), 0)
+  }
   if (!hasProvenanceMarker(text)) return null
+  return checkLibrary(name, text, inventory(), maxLearned)
+}
+
+function checkLibrary(name: string, text: string, inventory: SkillFacts[], maxLearned: number): GateResult | null {
   // Bundled skills are overwritten on upgrade: not a duplicate target, not part of the cap.
   const others = inventory.filter((f) => f.name !== name && !BUNDLED_SKILLS.has(f.name))
   if (maxLearned > 0) {

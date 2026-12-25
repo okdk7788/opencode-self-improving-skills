@@ -49,7 +49,7 @@ test("v2 adapter registers context/step/tool/idle hooks plus custom tools", asyn
   const req = { sessionID: "s1", system: [] as any[] }
   await sessionHooks["context"](req)
   assert.ok(req.system.some((p) => p.type === "text" && String(p.text).includes("self-improving-skills")))
-  await dispose()
+  await dispose?.()
 })
 
 test("v2 execute.before blocks invalid skill content", async () => {
@@ -70,6 +70,44 @@ test("v2 execute.before blocks invalid skill content", async () => {
   assert.equal(fs.existsSync(badPath), false, "blocked content must not be written by the plugin")
 })
 
+test("V2 patch checks the batch and reports a rollback even without an error object", async t => {
+  const { ctx, toolHooks } = makeCtx()
+  const dispose = await createV2Plugin().setup(ctx)
+  t.after(async () => { await dispose?.() })
+  const file = (id: string) => path.join(tmpHome, ".config/opencode/skills", id, "SKILL.md")
+  const skill = (id: string) => `---\nname: ${id}\ndescription: Analyze satellite imaging quality\nmetadata:\n  origin: distilled\n---\nbody\n`
+  const add = (id: string) => `*** Add File: ${file(id)}\n${skill(id).split("\n").map(line => "+" + line).join("\n")}`
+  const call = { tool: "patch", sessionID: "session-test", id: "patch", input: { patch: `*** Begin Patch\n${add("galaxy")}\n${add("optics")}\n*** End Patch` } }
+  assert.throws(() => toolHooks["execute.before"](call), { name: "SisBlockError", code: "duplicate" })
+  const valid = { ...call, input: { patch: `*** Begin Patch\n${add("galaxy")}\n*** End Patch` } }
+  await toolHooks["execute.before"](valid)
+  fs.mkdirSync(path.dirname(file("galaxy")), { recursive: true })
+  fs.writeFileSync(file("galaxy"), "invalid")
+  const failed: any = { ...valid, status: "error" }
+  await toolHooks["execute.after"](failed)
+  assert.match(failed.error.message, /moved-to-candidates/)
+  assert.equal(fs.existsSync(file("galaxy")), false)
+  await toolHooks["execute.before"](valid)
+  fs.writeFileSync(file("galaxy"), "invalid again")
+  const cause = new Error("partial write")
+  const event = { ...valid, status: "error", error: cause }
+  await toolHooks["execute.after"](event)
+  assert.equal(event.error, cause)
+  assert.match(cause.message, /partial write[\s\S]*moved-to-candidates/)
+  const frozen = Object.freeze(new TypeError("incomplete"))
+  for (const error of [frozen, "incomplete"]) {
+    await toolHooks["execute.before"](valid)
+    fs.writeFileSync(file("galaxy"), skill("galaxy"))
+    const interrupted: any = { ...valid, status: "failed", error }
+    await toolHooks["execute.after"](interrupted)
+    assert.match(interrupted.error.message, /incomplete[\s\S]*moved-to-candidates/)
+    if (error === frozen) {
+      assert.equal(interrupted.error.stack, frozen.stack)
+      assert.equal(interrupted.error.name, frozen.name)
+    }
+  }
+})
+
 test("v2 idle records failure outcomes from V2 tool state", async () => {
   const { ctx, sessionHooks } = makeCtx()
   ctx.session.context = async () => [
@@ -87,7 +125,7 @@ test("v2 idle records failure outcomes from V2 tool state", async () => {
   assert.equal(getSessionState(sid).outcome_recorded, true)
 })
 
-test("v2 execute.after rolls back an invalid edit and appends the error to the result", async () => {
+test("v2 execute.after replaces success in both channels after rollback", async () => {
   const { ctx, toolHooks } = makeCtx()
   const plugin = createV2Plugin()
   await plugin.setup(ctx)
@@ -101,12 +139,14 @@ test("v2 execute.after rolls back an invalid edit and appends the error to the r
   fs.writeFileSync(file, `---\nname: demo\ndescription: ${"x".repeat(400)}\n---\nbody\n`)
   // V2 result fields are readonly: the hook must replace the result object,
   // which the host copies back, instead of writing into it.
-  const result = Object.freeze({ output: "written" })
+  const result = Object.freeze({ output: "written", content: [{ type: "text", text: "written" }] })
   const afterInput: any = { ...beforeInput, status: "completed", result }
   await toolHooks["execute.after"](afterInput)
   assert.notEqual(afterInput.result, result)
   assert.equal(result.output, "written")
-  assert.match(String(afterInput.result.output ?? afterInput.result.content), /SKILL.md|description/)
+  assert.match(afterInput.result.output, /Rollback outcome: restored/)
+  assert.doesNotMatch(afterInput.result.output, /written/)
+  assert.deepEqual(afterInput.result.content, [{ type: "text", text: afterInput.result.output }])
   assert.equal(fs.readFileSync(file, "utf-8"), original)
 })
 
@@ -157,7 +197,7 @@ test("v2 custom tools return library state and dispose releases registrations", 
   assert.equal(evo.total_skills, cur.total_learned)
   const opt = JSON.parse((await tools.optimize_skill.execute({ name: "../etc" }, { sessionID: "s1" })).content)
   assert.equal(opt.error, "invalid_skill_name")
-  await dispose()
+  await dispose?.()
   assert.equal(disposed, 4)
 })
 

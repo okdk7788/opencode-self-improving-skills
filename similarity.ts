@@ -74,8 +74,10 @@ export function containment(small: Iterable<string>, large: Iterable<string>): n
 }
 
 function frontmatter(text: string): string {
-  const m = FRONTMATTER_RE.exec(text || "");
-  return m ? m[1] : "";
+  const m = FRONTMATTER_RE.exec((text || "").replace(/^\uFEFF/, ""));
+  if (!m) return "";
+  const indent = /^[ \t]*(?=[\w-]+[ \t]*:)/m.exec(m[1])?.[0] ?? "";
+  return indent ? m[1].split("\n").map(line => line.startsWith(indent) ? line.slice(indent.length) : line).join("\n") : m[1];
 }
 
 /** The `description` scalar of a SKILL.md, folded to one line for `>`/`>-`

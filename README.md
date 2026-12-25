@@ -12,7 +12,7 @@ A 6-stage loop runs **entirely in the background**, no user intervention require
 
 2. **REVIEW** — the sibling `skill-distiller` skill (loaded via the `skill` tool) holds the decision procedure: patch existing > patch umbrella > add supporting file > create new class-level skill only as last resort.
 
-3. **STORE** — writes go to `~/.config/opencode/skills/<name>/SKILL.md`. `tool.execute.before` backs up the prior file and refuses a bad *new* skill before it is written (`write`, `apply_patch` Add File); `tool.execute.after` validates and rolls back (`edit`, `apply_patch`). Rules: a new skill's description ≤300 characters (folded `>-`/`|` descriptions counted in full) and body ≤20,000 characters; an existing skill whose description is already over 300 may not grow it; a new skill with the plugin's provenance marker that is too similar to an existing one (name Jaccard ≥0.5 or description Jaccard ≥0.4) is blocked and kept in `self-improve/candidates/<name>/` — the error tells the agent to patch the existing skill; the learned-skill library is capped (default 100). Patching an existing skill is never blocked by the similarity gate. If an invalid *new* file is caught after the write, it is moved to `candidates/` — an older backup of the same name is never put back, and nothing is deleted.
+3. **STORE** — writes go to `~/.config/opencode/skills/<name>/SKILL.md`. `tool.execute.before` backs up the prior file and refuses a bad *new* skill before it is written (`write`, `apply_patch` Add File); `tool.execute.after` validates and rolls back (`edit`, `apply_patch`). Rules: a new skill's description ≤300 characters (folded `>-`/`|` descriptions counted in full) and body ≤20,000 characters; an existing skill whose description is already over 300 may not grow it; a new skill with the plugin's provenance marker that is too similar to an existing one (name Jaccard ≥0.5 or description Jaccard ≥0.4) is blocked and kept in `self-improve/candidates/<name>/` — the error tells the agent to patch the existing skill; the learned-skill library is capped (default 100). A body-only patch skips similarity checks. Adding provenance to an existing skill uses the same checks as creation. Changing a learned skill's description triggers a duplicate check, even if the edit also removes provenance. If an invalid *new* file is caught after the write, it is moved to `candidates/` — an older backup of the same name is never put back, and nothing is deleted.
 
 4. **DISCOVER** — opencode rescans the skills dir at session start; new skills appear automatically next session.
 
@@ -96,7 +96,7 @@ self-improve/
 | `SIS_DISTILL_THRESHOLD` | `40` | Tool calls since the last nudge / distillation before the nudge fires (original: `analyze_turn.py`) |
 | `SIS_MIN_FILE_EDITS` | `3` | File edits in the same segment (original: `analyze_turn.py`) |
 | `SIS_DISTILL_READONLY_THRESHOLD` | `80` | Tool calls in a segment with **0** edits — nudges to distill investigation/debugging technique. `0` turns it off |
-| `SIS_MAX_LEARNED_SKILLS` | `100` | Cap on learned skills (those with the provenance marker); new marked skills are refused at the cap. Patching is never refused |
+| `SIS_MAX_LEARNED_SKILLS` | `100` | Cap on learned skills, including existing entries that gain provenance. Edits to already learned skills do not consume another slot |
 | `SIS_CURATE_MIN_SKILLS` | `8` | Learned-skill count for curation hint |
 | `SIS_CURATE_INTERVAL_DAYS` | `7` | Days between auto-curator hints |
 
@@ -107,6 +107,12 @@ The evolution trigger has hard-coded thresholds (`use ≥ 2`, `fail ≥ 1`, 24h 
 ## Curation (`curator_status`)
 
 The tool computes the candidates; **nothing is moved automatically**. A learned skill is a *stale* candidate after 30 idle days and an *archive* candidate after 45 (60 / 90 if it was used 3+ times). Skills written by the user, pinned skills and the bundled `skill-distiller` / `optimize-skill` are never candidates. "Idle" is the most recent of the last use (`skill` tool), the last view (`read` of its SKILL.md) and the last patch by someone other than the distiller (a patch to a file marked `origin: distilled` is maintenance, not activity; edits are not counted as views, and neither is anything done while the distiller or curator is running). After the user confirms, the agent moves the skill folder to `~/.config/opencode/self-improve/archive/<name>` (`<name>.<YYYYmmddTHHMMSSZ>` if taken) — the archive lives outside `skills/` because opencode scans `skills/**/SKILL.md` recursively. A skill found there is recorded as archived (no "(deleted)"), and one that comes back is active again.
+
+## Concurrent edits
+
+Managed edits require `node:sqlite` (tested on Node 22.23.4). Without it, the plugin still loads but refuses managed edits. The hooks reserve each managed `skills/<name>/SKILL.md` with `edit-<hash>.sqlite` under `self-improve/`. Additions, partial edits and changes to description or provenance also reserve `new-skill-gate.sqlite`. Retry a busy call after the other edit finishes. These locks coordinate plugin instances on the same machine, not shell commands or external editors.
+
+A patch can add several skills. Submit additions of learned skills separately from updates to existing skills. Move or delete managed entries outside these edit hooks. After the host writes, the plugin validates the batch against one inventory. On rejection or an explicit tool failure it tries to restore all changed managed targets and reports each outcome. The V1 SDK does not require a failure status. Idle and disposal have no tool result channel, so recovery diagnostics go to the plugin log. Inspect missing or replaced targets manually. Session idle and plugin disposal validate outstanding edits before releasing reservations. With no completion callback, valid changes stay in place but do not count as successful edits. If the host emits neither an after hook nor idle, reservations remain until disposal or exit. A crash releases locks but cannot undo a partial host write. Check the active files against `backups/` before retrying an interrupted edit.
 
 ## Limits
 

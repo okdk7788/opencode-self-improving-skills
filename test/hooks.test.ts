@@ -7,6 +7,7 @@ import * as path from "node:path"
 // State paths are computed when index.ts loads, so point HOME at a temp dir first.
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "sis-hooks-"))
 process.env.HOME = HOME
+process.env.SIS_MAX_LEARNED_SKILLS = "100"
 delete process.env.SIS_DEBUG
 const SKILLS = path.join(HOME, ".config", "opencode", "skills")
 const STATE = path.join(HOME, ".config", "opencode", "self-improve")
@@ -69,11 +70,28 @@ test("patching an existing skill is not gated, even with near-identical content"
   assert.match(fs.readFileSync(skillFile("sqlite-migration-ordering"), "utf-8"), /new gotcha/)
 })
 
+test("V1 apply_patch checks descriptions across additions in output.args", async () => {
+  const add = (id: string) => `*** Add File: ${skillFile(id)}\n${skill(id, "Map coastal erosion along cliffs").split("\n").map(line => "+" + line).join("\n")}`
+  const patchText = `*** Begin Patch\n${add("delta")}\n${add("ocean")}\n*** End Patch`
+  await assert.rejects(before("apply_patch", { patchText }), { name: "SisBlockError", code: "duplicate" })
+  assert.equal(fs.readFileSync(path.join(STATE, "candidates/ocean/SKILL.md"), "utf8"), skill("ocean", "Map coastal erosion along cliffs"))
+})
+
 test("apply_patch Add File of an oversize new skill is refused (path taken from the patch header)", async () => {
   const f = skillFile("patch-added")
   const body = skill("patch-added", "x".repeat(400)).split("\n").map((l) => "+" + l).join("\n")
   const patchText = `*** Begin Patch\n*** Add File: ${f}\n${body}\n*** End Patch`
   await assert.rejects(before("apply_patch", { patchText }), /규칙에 맞지 않아/)
+})
+
+test("V1 reports an explicit failure after a valid but partial write", async () => {
+  const filePath = skillFile("partial-write")
+  const args = { filePath, content: skill("partial-write", "Select laboratory microscope lenses") }
+  const id = await before("write", args)
+  fs.mkdirSync(path.dirname(filePath))
+  fs.writeFileSync(filePath, args.content)
+  await assert.rejects(hooks["tool.execute.after"]({ tool: "write", args, callID: id, sessionID: SID, status: "error" }, {}), /moved-to-candidates/)
+  assert.equal(fs.existsSync(filePath), false)
 })
 
 test("non-skill files never block the tool", async () => {
@@ -168,7 +186,11 @@ test("a new distilled skill with a name close to a bundled skill is not blocked"
     fs.writeFileSync(skillFile(n), skill(n, n === "optimize-skill" ? "Use when optimizing a skill from failure traces" : "Use when distilling techniques"))
   }
   const content = skill("skill-optimize-guide", "Quarterly zebra harvest calendar planning")
-  await before("write", { filePath: skillFile("skill-optimize-guide"), content })
+  const args = { filePath: skillFile("skill-optimize-guide"), content }
+  const id = await before("write", args)
+  fs.mkdirSync(path.dirname(args.filePath))
+  fs.writeFileSync(args.filePath, content)
+  await after("write", args, id)
 })
 
 test("bundled skills do not count toward the learned-skill cap (98 learned + 2 bundled is under 100)", async () => {
@@ -180,12 +202,14 @@ test("bundled skills do not count toward the learned-skill cap (98 learned + 2 b
   // other tests left a few marked skills; remove them so exactly 98 learned remain
   for (const e of fs.readdirSync(SKILLS)) if (!e.startsWith("cap-filler-") && !["optimize-skill", "skill-distiller"].includes(e)) fs.rmSync(path.join(SKILLS, e), { recursive: true })
   const fresh = { filePath: skillFile("fresh-capcheck"), content: skill("fresh-capcheck", "Completely unrelated mango tango") }
-  await before("write", fresh) // 98 learned + 2 bundled: under the cap
-  for (const n of ["one-more", "two-more"]) {
-    fs.mkdirSync(path.join(SKILLS, n), { recursive: true })
-    fs.writeFileSync(skillFile(n), skill(n, `${n} plum quince`))
-  }
-  await assert.rejects(before("write", fresh), /상한/) // 100 learned: at the cap
+  const id = await before("write", fresh) // 98 learned + 2 bundled: under the cap
+  fs.mkdirSync(path.dirname(fresh.filePath))
+  fs.writeFileSync(fresh.filePath, fresh.content)
+  await after("write", fresh, id)
+  fs.mkdirSync(path.join(SKILLS, "one-more"), { recursive: true })
+  fs.writeFileSync(skillFile("one-more"), skill("one-more", "plum quince"))
+  const extra = { filePath: skillFile("extra"), content: skill("extra", "Collect pollen forecasts") }
+  await assert.rejects(before("write", extra), { code: "cap" }) // 100 learned: at the cap
 })
 
 test("curator_status shows a skill that came back from the archive as active in the same call", async () => {
